@@ -1,0 +1,15 @@
+[package]
+name = "n64menu"
+version = "0.1.0"
+edition = "2021"
+description = "Lanceur Nintendo 64 : bibliothèque de jeux, préparation en arrière-plan, réglages"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "ultranative"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38"
+n64native = { path = "../n64native" }
+gilrs = "0.11"

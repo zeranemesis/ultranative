@@ -1,0 +1,6 @@
+[package]
+name = "n64rt"
+version = "0.1.0"
+edition = "2021"
+description = "Interface du code N64 recompilé"
+license = "GPL-3.0-or-later"

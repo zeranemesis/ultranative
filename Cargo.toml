@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["n64rt", "n64recomp", "n64native", "n64menu"]
+
+[profile.release]
+debug = 1
+
+# Version livrée : plus longue à construire, exécutable plus petit (cargo build --profile livraison).
+[profile.livraison]
+inherits = "release"
+debug = 0
+lto = "thin"
+codegen-units = 1
+strip = true

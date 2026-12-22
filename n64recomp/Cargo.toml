@@ -1,0 +1,19 @@
+[package]
+name = "n64recomp"
+version = "0.1.0"
+edition = "2021"
+description = "Recompilateur statique Nintendo 64 (MIPS R4300 vers Rust)"
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "n64recomp"
+path = "src/main.rs"
+
+[dependencies]
+n64rt = { path = "../n64rt" }
+cranelift-codegen = "0.139"
+cranelift-frontend = "0.139"
+cranelift-native = "0.139"

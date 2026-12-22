@@ -1,0 +1,8 @@
+target/
+*.z64
+*.n64
+*.v64
+*.sra
+*.eep
+*.fla
+*.mpk
