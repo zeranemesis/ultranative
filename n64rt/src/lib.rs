@@ -21,7 +21,14 @@ pub struct Frame {
     /// Adresse de retour attendue et pile au moment de l'appel.
     pub ret: u32,
     pub sp: u32,
+    /// Région qui appelle (`SANS_REGION` : l'hôte).
+    pub region: u32,
 }
+pub const SANS_REGION: u32 = u32::MAX;
+/// Adresse de retour d'un cadre dont le code a changé pendant l'appel : aucune vraie adresse n'est impaire.
+pub const PERIME: u32 = 1;
+/// `Cpu::unwind` : du code vient d'être invalidé, l'hôte doit revoir les cadres en cours.
+pub const RELIRE: usize = usize::MAX;
 
 #[repr(C)]
 pub struct Cpu {
@@ -58,6 +65,8 @@ pub struct Cpu {
     pub vals: *const std::sync::atomic::AtomicU32,
     /// Fonctions d'aide appelées par le code traduit (voir `aide`).
     pub help: *const usize,
+    /// Cycles rendus par `Slow::defaut` pour que l'accès lent qui suit ait lieu à l'heure exacte ; il les reprend.
+    pub avance: i64,
 }
 
 /// Fonction d'une région (interface C : le code du jeu est dans une DLL chargée par le moteur).
@@ -90,6 +99,11 @@ pub struct Slow {
     pub cache: extern "C" fn(&mut Cpu, u32, u32),
     /// Instruction non traduite : erreur de construction signalée par l'hôte.
     pub unhandled: extern "C" fn(&mut Cpu, u32) -> u32,
+    /// Marque `PERIME` les cadres dont le code a changé.
+    pub relire: extern "C" fn(&mut Cpu),
+    /// Donnée hors de KSEG0/1 dont la page n'est pas directe : (instruction, adresse, code d'exception, +0x100 dans une
+    /// case de délai, cycles comptés d'avance dans les 16 bits hauts : voir `Cpu::avance`). Lève le défaut du TLB s'il y a lieu.
+    pub defaut: extern "C" fn(&mut Cpu, u32, u32, u32),
 }
 
 // ---------------------------------------------------------------- mémoire
@@ -396,11 +410,11 @@ pub fn derniers_appels(c: &Cpu) -> String {
     (c.ssn.saturating_sub(8)..c.ssn).rev().map(|i| unsafe { format!("{:08x} ", (*c.ss.add(i)).ret) }).collect()
 }
 
-fn push(c: &mut Cpu, ret: u32, sp: u32) {
+fn push(c: &mut Cpu, ret: u32, region: u32) {
     if c.ssn == c.sscap {
         panic!("pile d'appels natifs pleine ({} cadres)", c.sscap);
     }
-    unsafe { *c.ss.add(c.ssn) = Frame { ret, sp } };
+    unsafe { *c.ss.add(c.ssn) = Frame { ret, sp: c.r[29] as u32, region } };
     c.ssn += 1;
 }
 
@@ -414,6 +428,7 @@ fn pleine(c: &Cpu) -> bool {
 /// Les retours vers les cadres abandonnés passent ensuite par la table, comme un saut ordinaire.
 #[cold]
 fn aplatir(c: &mut Cpu, target: u32) -> Option<u32> {
+    revoir(c);
     c.unwind = 1;
     Some(target)
 }
@@ -428,6 +443,14 @@ fn find(c: &Cpu, r: u32, below: usize) -> Option<usize> {
     })
 }
 
+/// Sert une demande de relecture des cadres (cache d'instructions vidé pendant l'appel).
+pub fn revoir(c: &mut Cpu) {
+    if c.unwind == RELIRE {
+        c.unwind = 0;
+        (c.slow.relire)(c);
+    }
+}
+
 /// Fin d'un appel : `r` est ce qu'a rendu l'appelé. Rend `None` pour continuer après l'appel,
 /// `Some(x)` pour rendre `x` plus haut (déroulement vers un cadre plus ancien).
 #[inline(always)]
@@ -435,6 +458,10 @@ fn finish(c: &mut Cpu, mut r: u32, ret: u32) -> Option<u32> {
     let me = c.ssn - 1;
     loop {
         if c.unwind != 0 {
+            if c.unwind == RELIRE {
+                revoir(c);
+                continue;
+            }
             if c.unwind - 1 == me {
                 c.unwind = 0;
                 break;
@@ -456,7 +483,9 @@ fn finish(c: &mut Cpu, mut r: u32, ret: u32) -> Option<u32> {
         }
     }
     c.ssn = me;
-    if r == ret {
+    // Cadre périmé (1080 Snowboarding relie ses modules pendant l'appel) : la suite est prise dans le nouveau code.
+    // Page du TLB retirée pendant l'appel (GoldenEye) : l'aiguillage lève le défaut, comme la console au retour.
+    if r == ret && unsafe { (*c.ss.add(me)).ret } == ret && (ret >> 30 == 2 || directe(c, ret)) {
         None
     } else {
         Some(r)
@@ -465,14 +494,16 @@ fn finish(c: &mut Cpu, mut r: u32, ret: u32) -> Option<u32> {
 
 /// `jal` vers une fonction connue.
 #[inline(always)]
-pub fn call(c: &mut Cpu, f: RegionFn, target: u32, ret: u32) -> Option<u32> {
+pub fn call(c: &mut Cpu, f: RegionFn, target: u32, ret: u32, region: u32) -> Option<u32> {
     if pleine(c) {
         return aplatir(c, target);
     }
-    push(c, ret, c.r[29] as u32);
-    let r = match evenement(c, target) {
-        None => f(c, target),
-        Some(r) => r,
+    push(c, ret, region);
+    let r = if c.cycles > 0 {
+        f(c, target)
+    } else {
+        // L'événement a pu retirer ou changer le code appelé : repris par l'aiguillage.
+        evenement(c, target).unwrap_or_else(|| (c.slow.dispatch)(c, target))
     };
     finish(c, r, ret)
 }
@@ -487,23 +518,12 @@ fn evenement(c: &mut Cpu, pc: u32) -> Option<u32> {
     (r != pc).then_some(r)
 }
 
-/// Appel direct d'une région connue, si sa traduction est toujours valide pour les bancs `g`, sinon par la
-/// table. Hors ligne : une seule instruction d'appel par site dans le code traduit (code plus petit).
 #[inline(never)]
-pub fn callv(c: &mut Cpu, v: &std::sync::atomic::AtomicU32, g: u32, f: RegionFn, target: u32, ret: u32) -> Option<u32> {
-    if v.load(std::sync::atomic::Ordering::Relaxed) == g {
-        call(c, f, target, ret)
-    } else {
-        call_dyn(c, target, ret)
-    }
-}
-
-#[inline(never)]
-pub fn call_dyn(c: &mut Cpu, target: u32, ret: u32) -> Option<u32> {
+pub fn call_dyn(c: &mut Cpu, target: u32, ret: u32, region: u32) -> Option<u32> {
     if pleine(c) && c.ssn > 1 {
         return aplatir(c, target);
     }
-    push(c, ret, c.r[29] as u32);
+    push(c, ret, region);
     let r = match evenement(c, target) {
         None => (c.slow.dispatch)(c, target),
         Some(r) => r,
@@ -512,7 +532,34 @@ pub fn call_dyn(c: &mut Cpu, target: u32, ret: u32) -> Option<u32> {
 }
 /// Pour l'hôte : exécute depuis `pc` jusqu'au retour vers `ret` (interruption, démarrage).
 pub fn run_until(c: &mut Cpu, pc: u32, ret: u32) -> Option<u32> {
-    call_dyn(c, pc, ret)
+    call_dyn(c, pc, ret, SANS_REGION)
+}
+
+/// Table à clés entières déjà bien réparties (adresses de code, empreintes) : une multiplication suffit, là où le hachage
+/// de la bibliothèque standard coûte plus que la recherche (900 recherches de code par image dans Super Mario 64).
+pub type Table<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<Hache>>;
+#[derive(Default)]
+pub struct Hache(u64);
+impl std::hash::Hasher for Hache {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, octets: &[u8]) {
+        octets.iter().for_each(|&o| self.write_u64(o as u64));
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(v as u64);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        let p = (self.0 ^ v) as u128 * 0x9E37_79B9_7F4A_7C15;
+        self.0 = p as u64 ^ (p >> 64) as u64;
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
 }
 
 /// Génération d'un banc (garde des appels directs vers du code qui peut avoir été remplacé).
@@ -613,12 +660,12 @@ pub const AUCUNE: u64 = u64::MAX;
 fn enc(r: Option<u32>) -> u64 {
     r.map_or(AUCUNE, |x| x as u64)
 }
-extern "C" fn h_call_region(c: &mut Cpu, ri: u32, g: u32, target: u32, ret: u32) -> u64 {
+extern "C" fn h_call_region(c: &mut Cpu, ri: u32, g: u32, target: u32, ret: u32, region: u32) -> u64 {
     let v = unsafe { &*c.vals.add(ri as usize) };
-    enc(if v.load(std::sync::atomic::Ordering::Relaxed) == g { call(c, unsafe { *c.fns.add(ri as usize) }, target, ret) } else { call_dyn(c, target, ret) })
+    enc(if v.load(std::sync::atomic::Ordering::Relaxed) == g { call(c, unsafe { *c.fns.add(ri as usize) }, target, ret, region) } else { call_dyn(c, target, ret, region) })
 }
-extern "C" fn h_call_dyn(c: &mut Cpu, target: u32, ret: u32) -> u64 {
-    enc(call_dyn(c, target, ret))
+extern "C" fn h_call_dyn(c: &mut Cpu, target: u32, ret: u32, region: u32) -> u64 {
+    enc(call_dyn(c, target, ret, region))
 }
 macro_rules! charge {
     ($n:ident, $f:ident) => {
@@ -667,13 +714,21 @@ extern "C" fn h_floor(_: &mut Cpu, v: f64) -> f64 {
     v.floor()
 }
 
-/// Tour d'une boucle sans fin qui ne fait qu'appeler une fonction (le fil inactif qui rend la main). Quatre tours
-/// de suite au même coût, sans événement entre eux : rien ne bouge plus, on passe au prochain événement.
+/// Tours de suite au même coût d'une boucle d'attente (voir `h_repos`).
+static TOURS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Le jeu vient de lire une valeur qui avance avec le temps (ligne du VI, Count, reste du son) : la boucle en cours
+/// l'attend peut-être, sans événement à la clé.
+pub fn heure_lue() {
+    TOURS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tour d'une boucle qui ne fait qu'appeler une fonction (le fil inactif qui rend la main). Quatre tours
+/// de suite au même coût, sans événement entre eux ni lecture de l'heure : rien ne bouge plus, on passe au prochain événement.
 extern "C" fn h_repos(c: &mut Cpu) {
-    use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
     static AVANT: AtomicI64 = AtomicI64::new(0);
     static COUT: AtomicI64 = AtomicI64::new(0);
-    static TOURS: AtomicU32 = AtomicU32::new(0);
     if repos_atteint(c.cycles, AVANT.swap(c.cycles, Relaxed), &COUT, &TOURS) {
         c.cycles = 0;
     }

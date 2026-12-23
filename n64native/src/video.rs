@@ -2,7 +2,7 @@
 
 use crate::window::{Image, SHARED};
 use crate::*;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// État du mode fenêtré, propre au fil du jeu.
@@ -15,10 +15,33 @@ pub fn frame(h: &mut Host) {
     if h.frame % 60 == 0 {
         h.save.flush();
     }
+    vignette(h);
     if !h.cfg.headless {
         live(h);
     }
+    let codes = std::mem::take(&mut h.codes);
+    codes.iter().for_each(|c| gameshark(h, c));
+    h.codes = codes;
     script(h);
+    // N64_ETAT="S1@600,C1@900" (essais) : sauver ou charger une place à ces images, une seule fois chacune.
+    static ETATS: std::sync::OnceLock<std::sync::Mutex<Vec<(bool, usize, u64)>>> = std::sync::OnceLock::new();
+    let etats = ETATS.get_or_init(|| {
+        let v = std::env::var("N64_ETAT").unwrap_or_default();
+        v.split(',').filter_map(|e| e.split_once('@').and_then(|(p, i)| Some((p.starts_with('C'), p.get(1..)?.parse().ok()?, i.parse().ok()?)))).collect::<Vec<_>>().into()
+    });
+    etats.lock().unwrap().retain(|&(charge, place, image)| {
+        if image == h.frame {
+            crate::etat::demander(place, charge);
+        }
+        image != h.frame
+    });
+    crate::retouches::suivre(h, false);
+    crate::large::mots(h);
+    suivi(h);
+    if crate::cop0::detail_empreinte().is_some() {
+        let m = n64rt::hash_words(h.mem.rdram.iter().copied(), n64rt::HASH0);
+        eprintln!("[empreinte] {} {} {:016x} {m:016x}", h.frame, h.now(), crate::cop0::SUITE.load(Ordering::Relaxed));
+    }
     // N64_SHOT=n : une capture toutes les n images ; N64_SHOT=a,b,c : captures à ces images.
     static SHOT: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let v = SHOT.get_or_init(|| std::env::var("N64_SHOT").unwrap_or_default().split(',').filter_map(|n| n.trim().parse().ok()).collect());
@@ -27,6 +50,13 @@ pub fn frame(h: &mut Host) {
         l => l.contains(&h.frame),
     } {
         shot(h);
+    }
+}
+
+/// Après un arrêt voulu : la cadence repart de maintenant, sans rattraper le retard.
+pub fn a_l_heure(h: &mut Host) {
+    if let Some(l) = h.live.as_mut() {
+        l.next = Instant::now();
     }
 }
 
@@ -48,9 +78,7 @@ fn live(h: &mut Host) {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        if let Some(l) = h.live.as_mut() {
-            l.next = Instant::now();
-        }
+        a_l_heure(h);
         if SHARED.quit.load(Ordering::Relaxed) {
             return live(h);
         }
@@ -62,7 +90,7 @@ fn live(h: &mut Host) {
     p.y = (v >> 24) as i8;
     let img = image(h);
     if let Some(img) = img {
-        *SHARED.image.lock().unwrap() = Some(img);
+        *SHARED.image.lock().unwrap() = Some((img, gamma(h)));
         if let Some(f) = SHARED.fenetre.get() {
             f.request_redraw();
         }
@@ -94,11 +122,11 @@ fn live(h: &mut Host) {
 }
 
 /// N64_INPUT="image+durée:BOUTONS…;…" : entrées scriptées pour les essais (ex. "300+5:START;500+60:Y80,A").
-/// Boutons : A B Z START L R CU CD CL CR DU DD DL DR, stick : X<n> Y<n>.
+/// Boutons : A B Z START L R CU CD CL CR DU DD DL DR, stick : X<n> Y<n> ; P2 à P4 (ou J2 à J4) : manette visée (1 sinon, voir N64_MANETTES).
 /// Codes GameShark appliqués à chaque image de la plage : GS=8033B2490004 (80/A0 : 8 bits, 81/A1 : 16 bits,
 /// D0/D1 : la suite seulement si l'octet/le mot vaut…, D2/D3 : si différent). Sert au tour des zones.
 fn script(h: &mut Host) {
-    static S: std::sync::OnceLock<Vec<(u64, u64, u16, i8, i8, Vec<(u32, u16)>)>> = std::sync::OnceLock::new();
+    static S: std::sync::OnceLock<Vec<(u64, u64, u16, i8, i8, Vec<(u32, u16)>, usize)>> = std::sync::OnceLock::new();
     let s = S.get_or_init(|| {
         let mut v = Vec::new();
         for e in std::env::var("N64_INPUT").unwrap_or_default().split(';') {
@@ -107,6 +135,7 @@ fn script(h: &mut Host) {
             let (Ok(f), Ok(d)) = (f.trim().parse::<u64>(), d.trim().parse::<u64>()) else { continue };
             let (mut b, mut x, mut y) = (0u16, 0i8, 0i8);
             let mut gs = Vec::new();
+            let mut m = 0;
             for k in keys.split(',').map(str::trim) {
                 if let Some(c) = k.strip_prefix("GS=") {
                     let c: String = c.chars().filter(|c| c.is_ascii_hexdigit()).collect();
@@ -116,6 +145,10 @@ fn script(h: &mut Host) {
                     continue;
                 }
                 b |= match k {
+                    "P2" | "P3" | "P4" | "J2" | "J3" | "J4" => {
+                        m = (k.as_bytes()[1] - b'1') as usize;
+                        0
+                    }
                     "A" => pif::A,
                     "B" => pif::B,
                     "Z" => pif::Z,
@@ -140,23 +173,24 @@ fn script(h: &mut Host) {
                     }
                 };
             }
-            v.push((f, d, b, x, y, gs));
+            v.push((f, d, b, x, y, gs, m));
         }
         v
     });
     if s.is_empty() {
         return;
     }
-    let p = &mut h.pif.pads[0];
     if h.cfg.headless {
-        *p = crate::pif::Pad { connected: true, ..Default::default() };
+        for (i, p) in h.pif.pads.iter_mut().enumerate() {
+            *p = crate::pif::Pad { connected: i == 0 || p.connected, ..Default::default() };
+        }
     }
-    for (f, d, b, x, y, gs) in s {
+    for (f, d, b, x, y, gs, m) in s {
         let (f, d, b, x, y) = (*f, *d, *b, *x, *y);
         if (f..f + d).contains(&h.frame) {
             gameshark(h, gs);
         }
-        let p = &mut h.pif.pads[0];
+        let p = &mut h.pif.pads[*m];
         if (f..f + d).contains(&h.frame) {
             p.buttons |= b;
             if x != 0 {
@@ -169,19 +203,41 @@ fn script(h: &mut Host) {
     }
 }
 
+/// N64_SUIVI=adresse,adresse>décalage>décalage… : ces mots à chaque image (chaque > suit le pointeur), pour les essais.
+fn suivi(h: &Host) {
+    static S: std::sync::OnceLock<Vec<Vec<u32>>> = std::sync::OnceLock::new();
+    let s = S.get_or_init(|| {
+        let v = std::env::var("N64_SUIVI").unwrap_or_default();
+        v.split(',').map(|e| e.split('>').filter_map(|n| u32::from_str_radix(n, 16).ok()).collect()).filter(|e: &Vec<u32>| !e.is_empty()).collect()
+    });
+    if !s.is_empty() {
+        let lire = |a: u32| if a & 0x1FFF_FFFF < 0x80_0000 { h.mem.r32(a & 0x1FFF_FFFC) } else { 0 };
+        let v: Vec<_> = s.iter().map(|e| format!("{:08x}", lire(e[1..].iter().fold(e[0], |a, o| lire(a).wrapping_add(*o))))).collect();
+        eprintln!("[suivi] {} {}", h.frame, v.join(" "));
+    }
+}
+
+/// Lignes GameShark d'un code. Une condition fausse saute la ligne suivante, et celles des conditions qui la suivent.
 fn gameshark(h: &mut Host, codes: &[(u32, u16)]) {
     let mut sauter = false;
+    // Un code peut changer des instructions du jeu : celles de ce banc sont alors reconnues à nouveau.
+    let ecrire = |h: &mut Host, p: u32, v: u8| {
+        if h.mem.r8(p) != v {
+            h.mem.w8(p, v);
+            crate::cop0::touche(h, p, 1);
+        }
+    };
     for &(a, v) in codes {
-        if std::mem::take(&mut sauter) {
+        if if a >> 28 == 0xD { sauter } else { std::mem::take(&mut sauter) } {
             continue;
         }
         let p = a & 0x00FF_FFFF;
         let lit16 = |h: &Host| h.mem.r16(p & !1);
         match a >> 24 {
-            0x80 | 0xA0 => h.mem.w8(p, v as u8),
+            0x80 | 0xA0 => ecrire(h, p, v as u8),
             0x81 | 0xA1 => {
-                h.mem.w8(p & !1, (v >> 8) as u8);
-                h.mem.w8((p & !1) + 1, v as u8);
+                ecrire(h, p & !1, (v >> 8) as u8);
+                ecrire(h, (p & !1) + 1, v as u8);
             }
             0xD0 => sauter = h.mem.r8(p) != v as u8,
             0xD1 => sauter = lit16(h) != v,
@@ -203,13 +259,30 @@ fn vi_geom(h: &Host) -> Option<(u32, u32, u32, u32)> {
     let yscale = h.io.vi[13] & 0xFFF;
     let vstart = h.io.vi[10];
     let lines = (((vstart & 0x3FF) as i32 - ((vstart >> 16) & 0x3FF) as i32).unsigned_abs() / 2).max(1);
-    let height = ((lines * yscale) >> 10).clamp(1, 576);
-    Some((origin, width, height, bpp))
+    let height = (lines * yscale) >> 10;
+    // Entrelacé (bit 6) avec un pas de deux lignes : chaque trame montre une ligne sur deux d'une image deux fois plus
+    // haute (menus de Rogue Squadron, 512 x 448).
+    let vus = ((h.io.vi[9] & 0x3FF).saturating_sub(h.io.vi[9] >> 16 & 0x3FF) * (h.io.vi[12] & 0xFFF)) >> 10;
+    let (width, height) = if h.io.vi[0] & 0x40 != 0 && vus != 0 && width >= 2 * vus { (width / 2, height * 2) } else { (width, height) };
+    Some((origin, width, height.clamp(1, 576), bpp))
+}
+
+/// Points visibles d'une ligne de `width` : l'échelle du VI peut n'en montrer que le début (résolution « High » de Vigilante 8,
+/// 480 points sur 640). Les écarts de quelques points, réglages de centrage, sont ignorés.
+/// shortcut: une telle image reste en 4:3 en écran large, à étendre si d'autres jeux que Vigilante 8 s'en servent.
+fn visible(h: &Host, width: u32) -> u32 {
+    let n = 640 * (h.io.vi[12] & 0xFFF) >> 10;
+    if n > 0 && n * 10 < width * 9 { n } else { width }
 }
 
 /// Largeur affichée nulle (osViBlack) : l'écran reste noir, quoi que contienne l'image.
 fn eteint(h: &Host) -> bool {
     h.io.vi[9] == 0
+}
+
+/// Correction gamma du VI (VI_STATUS, bit 3) : la sortie vaut 2·√(64·c) pour chaque composante.
+fn gamma(h: &Host) -> bool {
+    h.io.vi[0] & 8 != 0
 }
 
 fn rdram_rgb(h: &Host, origin: u32, width: u32, height: u32, bpp: u32) -> Vec<[u8; 3]> {
@@ -235,16 +308,30 @@ fn image(h: &Host) -> Option<Image> {
         return Some(Image::Cpu([0, 0, 0, 255].repeat((width * height) as usize), width, height));
     }
     if let Some(r) = &h.renderer {
-        if let Some((a, w)) = r.target_for(origin, width) {
-            let s = r.scale;
-            let y0 = (origin - a) / (w * if bpp == 2 { 2 } else { 4 });
+        if let Some((a, w)) = r.target_for(origin, width, bpp) {
             let t = &r.targets[&(a, w)];
-            let iw = if r.wide > 1.0 { t.w } else { width * s };
-            return Some(Image::Gpu(t.color.clone(), y0 * s, iw, height * s));
+            let s = t.s;
+            let y0 = (origin - a) / (w * if bpp == 2 { 2 } else { 4 });
+            let large = t.w > w * s;
+            let vus = visible(h, width);
+            if vus < width {
+                return Some(Image::Gpu(t.color.clone(), [t.w.saturating_sub(w * s) / 2, y0 * s], vus * s, height * s, false));
+            }
+            let iw = if large { t.w } else { width * s };
+            return Some(Image::Gpu(t.color.clone(), [0, y0 * s], iw, height * s, large));
         }
     }
     let rgb = rdram_rgb(h, origin, width, height, bpp);
-    Some(Image::Cpu(rgb.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(), width, height))
+    let vus = visible(h, width);
+    let rgb: Vec<_> = rgb.chunks(width as usize).flat_map(|l| &l[..vus as usize]).collect();
+    Some(Image::Cpu(rgb.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(), vus, height))
+}
+
+/// N64_VIDAGE=fichier : copie de la RDRAM à la fin ou à un arrêt (diagnostic : désassembler le code chargé).
+pub fn vidage(h: &Host) {
+    if let Ok(p) = std::env::var("N64_VIDAGE") {
+        let _ = std::fs::write(p, (0..h.mem.rdram.len() as u32).flat_map(|k| h.mem.r32(k * 4).to_be_bytes()).collect::<Vec<u8>>());
+    }
 }
 
 pub fn finish(h: &mut Host) {
@@ -288,10 +375,7 @@ pub fn finish(h: &mut Host) {
             t = r(t + 0xC);
         }
     }
-    // N64_VIDAGE=fichier : copie de la RDRAM à la fin (diagnostic : désassembler le code chargé).
-    if let Ok(p) = std::env::var("N64_VIDAGE") {
-        let _ = std::fs::write(p, (0..h.mem.rdram.len() as u32).flat_map(|k| h.mem.r32(k * 4).to_be_bytes()).collect::<Vec<u8>>());
-    }
+    vidage(h);
     // N64_LISTE=adresse d'un pointeur de liste chaînée (ex. __osTimerList) : ses 12 premiers maillons (8 mots).
     if let Some(q) = std::env::var("N64_LISTE").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()) {
         let r = |a: u32| h.mem.r32(a & 0x1FFF_FFFF);
@@ -344,19 +428,128 @@ fn wav(h: &Host) {
     eprintln!("[audio] {} tâches, {:.1} s de son à {} Hz", h.audio.tasks, s.len() as f64 / 2.0 / rate as f64, rate);
 }
 
-/// Écrit l'image du VI en BMP dans le dossier du jeu (rendu GPU à l'échelle s'il existe).
-pub fn shot(h: &mut Host) {
-    let Some((origin, width, height, bpp)) = vi_geom(h) else { return };
-    if h.cfg.log {
-        let t: Vec<_> = h.renderer.as_ref().map(|r| r.targets.keys().map(|(a, w)| format!("{a:x}/{w}")).collect()).unwrap_or_default();
-        eprintln!("[vi] origine {origin:x} largeur {width} hauteur {height} ; cibles {t:?}");
+/// Vignette du lanceur : 320×240 en RGB 5-6-5 (petit-boutiste), sans en-tête.
+pub const VIGNETTE: (usize, usize) = (320, 240);
+
+/// Exploration (N64_VIGNETTE=1) : le rendu n'est allumé que quelques images avant chaque prise, et la plus riche
+/// des prises (couleurs différentes, peu de noir) devient l'image du jeu dans le lanceur.
+fn vignette(h: &mut Host) {
+    static ACTIF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ACTIF.get_or_init(|| std::env::var_os("N64_VIGNETTE").is_some()) {
+        return;
     }
-    let gpu = h.renderer.as_ref().and_then(|r| r.target_for(origin, width).and_then(|(a, w)| r.read(a, w, height + 1)));
+    static MIEUX: AtomicU64 = AtomicU64::new(0);
+    const AVANT: u64 = 24;
+    const PAS: u64 = 300;
+    let k = h.frame % PAS;
+    if h.frame < PAS {
+        return;
+    }
+    if k == PAS - AVANT {
+        h.no_gpu = false;
+    }
+    if k != 0 || h.no_gpu {
+        return;
+    }
+    h.no_gpu = true;
+    // Seulement une image dessinée par le jeu : la mémoire seule peut ne contenir que du bruit.
+    if !vi_geom(h).is_some_and(|(o, w, _, b)| h.renderer.as_ref().is_some_and(|r| r.target_for(o, w, b).is_some())) {
+        return;
+    }
+    let Some((w, hh, rgb)) = image_rgb(h) else { return };
+    let (vw, vh) = VIGNETTE;
+    let (l, hh) = (w as usize, hh as usize);
+    // Bords noirs (cachés par le cadre d'un téléviseur) : enlevés s'ils sont fins.
+    let clair = |p: &[u8; 3]| p.iter().any(|&c| c > 24);
+    let cols = (0..l).filter(|&x| (0..hh).any(|y| clair(&rgb[y * l + x])));
+    let rangs = (0..hh).filter(|&y| rgb[y * l..(y + 1) * l].iter().any(clair));
+    let bornes = |mut i: Box<dyn Iterator<Item = usize> + '_>, n: usize| {
+        let a = i.next().unwrap_or(0);
+        let b = i.last().unwrap_or(n - 1) + 1;
+        if (b - a) * 4 >= n * 3 { (a, b - a) } else { (0, n) }
+    };
+    let ((ox, w), (oy, hh)) = (bornes(Box::new(cols), l), bornes(Box::new(rangs), hh));
+    if w < vw / 2 || hh < vh / 2 {
+        return;
+    }
+    let mut couleurs = std::collections::HashSet::new();
+    let (mut clairs, mut out) = (0u64, Vec::with_capacity(vw * vh * 2));
+    for y in 0..vh {
+        for x in 0..vw {
+            // Moyenne des pixels rendus que couvre celui de la vignette.
+            let (x0, y0) = (ox + x * w / vw, oy + y * hh / vh);
+            let (x1, y1) = ((ox + (x + 1) * w / vw).max(x0 + 1), (oy + (y + 1) * hh / vh).max(y0 + 1));
+            let mut s = [0usize; 3];
+            for p in (y0..y1).flat_map(|b| rgb[b * l + x0..b * l + x1].iter()) {
+                (0..3).for_each(|c| s[c] += p[c] as usize);
+            }
+            let [r, g, b] = s.map(|v| v / ((x1 - x0) * (y1 - y0)));
+            clairs += (r + g + b > 60) as u64;
+            couleurs.insert((r >> 4, g >> 4, b >> 4));
+            out.extend_from_slice(&((r >> 3 << 11 | g >> 2 << 5 | b >> 3) as u16).to_le_bytes());
+        }
+    }
+    let note = couleurs.len() as u64 * clairs;
+    if note > MIEUX.fetch_max(note, Ordering::Relaxed) {
+        let _ = std::fs::write(h.cfg.dir.join("vignette.bin"), out);
+    }
+}
+
+/// Image du VI en RVB (rendu GPU à l'échelle s'il existe) : largeur, hauteur, pixels.
+fn image_rgb(h: &Host) -> Option<(u32, u32, Vec<[u8; 3]>)> {
+    let (origin, width, height, bpp) = vi_geom(h)?;
+    let l = width;
+    let gpu = h.renderer.as_ref().and_then(|r| r.target_for(origin, width, bpp).and_then(|(a, w)| r.read(a, w, height + 1)));
     let (width, height, rgb): (u32, u32, Vec<[u8; 3]>) = match gpu {
         Some((w, hh, rgba)) => (w, hh, rgba.chunks(4).map(|p| [p[0], p[1], p[2]]).collect()),
         None => (width, height, rdram_rgb(h, origin, width, height, bpp)),
     };
-    let rgb = if eteint(h) { vec![[0; 3]; rgb.len()] } else { rgb };
+    let vus = visible(h, l);
+    let (width, rgb) = if vus < l {
+        // L'image de la carte est à l'échelle du rendu, et centrée dans une cible élargie en 16:9.
+        let k = if crate::retouches::large() { crate::render::LARGE } else { 1.0 };
+        let s = (width as f32 / (l as f32 * k)).round().max(1.0) as u32;
+        let (x0, n) = ((width.saturating_sub(l * s) / 2) as usize, (vus * s) as usize);
+        (n as u32, rgb.chunks(width as usize).flat_map(|r| &r[x0..x0 + n]).copied().collect())
+    } else {
+        (width, rgb)
+    };
+    let rgb = match () {
+        _ if eteint(h) => vec![[0; 3]; rgb.len()],
+        _ if gamma(h) => rgb.iter().map(|p| p.map(|c| (c as u32 * 64).isqrt() as u8 * 2)).collect(),
+        _ => rgb,
+    };
+    Some((width, height, rgb))
+}
+
+/// Image du VI réduite à 320 points de large au plus, pour un état instantané.
+pub fn miniature(h: &Host) -> Option<(usize, usize, Vec<u8>)> {
+    let (w, hh, rgb) = image_rgb(h)?;
+    let (w, hh) = (w as usize, hh as usize);
+    // Toujours vue en 4:3 ou en 16:9, quelle que soit la définition du jeu.
+    let vh = 180;
+    let vw = if crate::retouches::large() && w * 3 > hh * 4 + hh / 2 { 320 } else { 240 };
+    let mut o = Vec::with_capacity(vw * vh * 3);
+    for y in 0..vh {
+        for x in 0..vw {
+            let (x0, y0) = (x * w / vw, y * hh / vh);
+            let (x1, y1) = (((x + 1) * w / vw).max(x0 + 1), ((y + 1) * hh / vh).max(y0 + 1));
+            let n = (x1 - x0) * (y1 - y0);
+            let s = (y0..y1).flat_map(|y| &rgb[y * w + x0..y * w + x1]).fold([0usize; 3], |s, p| [0, 1, 2].map(|k| s[k] + p[k] as usize));
+            o.extend(s.map(|v| (v / n) as u8));
+        }
+    }
+    Some((vw, vh, o))
+}
+
+/// Écrit l'image du VI en BMP dans le dossier du jeu.
+pub fn shot(h: &mut Host) {
+    let Some((origin, width, height, _)) = vi_geom(h) else { return };
+    if h.cfg.log {
+        let t: Vec<_> = h.renderer.as_ref().map(|r| r.targets.keys().map(|(a, w)| format!("{a:x}/{w}")).collect()).unwrap_or_default();
+        eprintln!("[vi] origine {origin:x} largeur {width} hauteur {height} état {:x} ; cibles {t:?}", h.io.vi[0]);
+    }
+    let Some((width, height, rgb)) = image_rgb(h) else { return };
     let mut px = Vec::with_capacity((width * height * 3 + height * 3) as usize);
     for y in (0..height).rev() {
         for p in &rgb[(y * width) as usize..((y + 1) * width) as usize] {

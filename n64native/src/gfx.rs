@@ -4,9 +4,15 @@
 
 use crate::*;
 
+#[path = "gfx_studios.rs"]
+mod studios;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ucode {
     F3d,
+    /// Première version de F3D (Wave Race 64, Shadows of the Empire) : sommets tous les 40 octets au lieu de
+    /// 10 mots, donc indices de triangles multipliés par 5, nombre de sommets sur 7 bits, et un quadrilatère.
+    F3dbeta,
     F3dex,
     F3dex2,
     S2dex,
@@ -19,6 +25,17 @@ pub enum Ucode {
     /// sommets (10 octets) et triangles (16 octets) envoyés par DMA.
     F3ddkr,
     F3djfg,
+    /// Hey You, Pikachu! : F3DEX2 dont les coordonnées de texture passent par une matrice 2 x 2 (GLideN64 : F3DAM).
+    F3dam,
+    /// Dark Rift : objets complets au lieu de commandes (gfx_studios.rs).
+    Turbo3d,
+    /// Star Wars: Rogue Squadron (Factor 5) : base F3D, listes en blocs chaînés (gfx_studios.rs).
+    F5rogue,
+    /// Battle for Naboo, Indiana Jones (Factor 5) : mêmes blocs, microcode à mémoire de travail (gfx_studios.rs).
+    F5naboo,
+    /// World Driver Championship et Stunt Racer 64 (GLideN64 : ZSortBOSS) : triangles déjà projetés et triés, calculs
+    /// en DMEM et son dans la même tâche (gfx_studios.rs).
+    Boss,
     Unknown,
 }
 
@@ -39,6 +56,12 @@ pub struct Tile {
     pub ult: u32,
     pub lrs: u32,
     pub lrt: u32,
+}
+
+impl crate::etat::Etat for Tile {
+    fn passer(&mut self, f: &mut crate::etat::Flux) {
+        crate::champs!(f, self.fmt, self.siz, self.line, self.tmem, self.pal, self.cms, self.cmt, self.masks, self.maskt, self.shifts, self.shiftt, self.uls, self.ult, self.lrs, self.lrt);
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -70,6 +93,21 @@ pub struct Tex {
     /// Niveaux de détail à la suite dans `rgba`, chacun moitié du précédent (1 : texture simple).
     pub niv: u32,
     pub rgba: std::sync::Arc<Vec<u8>>,
+    /// Image de pack qui la remplace (pack.rs) ; 0 : aucune.
+    pub hd: u32,
+    /// Texture prise dans une image déjà dessinée, lue sur la carte graphique : l'image, et son point à l'origine du tile.
+    pub cible: Option<((u32, u32), [f32; 2])>,
+    /// Image relue pendant qu'on dessine dedans et mise en gris (fin d'Ocarina of Time) : poids du rouge, du vert et du bleu.
+    pub gris: Option<[f32; 3]>,
+}
+
+/// Dernier chargement en TMEM pris dans une image déjà dessinée : place, ligne et étendue en TMEM, image et point d'origine.
+struct Prise {
+    tmem: u32,
+    line: u32,
+    mots: u32,
+    taille: [f32; 2],
+    cible: ((u32, u32), [f32; 2]),
 }
 
 /// État de dessin d'un lot de triangles.
@@ -84,13 +122,21 @@ pub struct DrawState {
     pub blend: [f32; 4],
     pub prim_lod: f32,
     pub prim_depth: f32,
+    pub conv: [i32; 6],
     pub zbuf: bool,
     pub tex: [Option<(Tex, Tile)>; 2],
     pub scissor: [f32; 4],
     /// Rectangle 2D (texrect/fillrect) en pixels de l'image.
     pub rect: bool,
+    /// Écran large : les dessins à plat (sans perspective) restent dans le 4:3. Les menus de Diddy Kong Racing garent leurs panneaux
+    /// juste à côté de l'écran ou les y laissent coupés.
+    pub plat_coupe: bool,
+    /// Rectangle qui couvre sa découpe d'un bord à l'autre (écran large : seuls ceux-là peuvent être des voiles).
+    pub plein: bool,
     /// Couleur unie (fillrect en mode remplissage) : `prim`.
     pub solid: bool,
+    /// Marge du jeu recouverte (large.rs) : la découpe qui touche un bord de l'image déborde avec elle (3D, rectangles sans texture).
+    pub borde: bool,
 }
 
 pub struct Draw {
@@ -110,11 +156,33 @@ pub struct Pass {
     pub verts: Vec<GpuVtx>,
     pub draws: Vec<Draw>,
     pub clear: Option<[f32; 4]>,
-    pub clear_depth: bool,
+    /// Partie du tampon Z que le jeu efface (points de ce tampon).
+    pub clear_depth: Vec<[f32; 4]>,
+    /// Image de profondeur que le jeu recopie dans son tampon Z (décors de Resident Evil 2) : valeurs de 0 à 1, par lignes de `width`.
+    pub copie_z: Vec<f32>,
+    /// Partie de l'image vraiment effacée par `clear` : une découpe plus haute, posée ensuite, agrandit le passage.
+    pub efface: [f32; 4],
+    /// Marge noire laissée par le jeu et recouverte en écran large (large.rs).
+    pub marge: f32,
+    /// Première colonne de l'image du jeu et fin de la dernière, sa marge noire enlevée (écran large, voir `cadre` dans render.rs).
+    pub cadre: [f32; 2],
+}
+
+/// Ce que le microcode attend du processeur au milieu d'une tâche.
+pub enum Attente {
+    /// Saut d'une commande sur elle-même : le processeur construit encore la suite et effacera ce saut (Gauntlet
+    /// Legends). Adresse du saut et pile.
+    Saut(u32, Vec<u32>),
+    /// Boss : signal 3 levé, le processeur le baisse.
+    Signal,
+    /// Boss : liste principale finie, la secondaire démarre au signal 0.
+    Secondaire,
 }
 
 #[derive(Default)]
 pub struct Gfx {
+    /// Suivi des chargements pour les packs de textures (pack.rs), seulement s'il y en a un.
+    pub suivi: Option<Box<crate::pack::Suivi>>,
     pub ucode: Option<Ucode>,
     ucode_addr: u32,
     seg: [u32; 16],
@@ -125,6 +193,10 @@ pub struct Gfx {
     verts: Vec<V>,
     vp_scale: [f32; 3],
     vp_trans: [f32; 3],
+    /// gSPClipRatio(FRUSTRATIO_1) : le microcode coupe les triangles au cadre de la vue, pas à deux fois sa taille.
+    au_cadre: bool,
+    /// Réglage de départ du microcode : au cadre pour F3D et F3DEX 1, deux fois sa taille pour F3DEX2.
+    cadre_defaut: bool,
     geom: u32,
     num_lights: usize,
     /// Couleur, direction, puis position, kc, kl, kq (lumière ponctuelle quand kc != 0).
@@ -151,6 +223,8 @@ pub struct Gfx {
     fill: u32,
     prim_lod: f32,
     prim_depth: f32,
+    /// G_SETCONVERT : K0 à K5 (textures YUV).
+    conv: [i32; 6],
     scissor: [f32; 4],
     timg: (u32, u32, u32, u32),
     cimg: (u32, u32, u32, u32),
@@ -158,6 +232,9 @@ pub struct Gfx {
     pub tiles: [Tile; 8],
     /// Matrice 2D des objets S2DEX : A, B, C, D, X, Y, BaseScaleX, BaseScaleY.
     obj_mtx: [f32; 8],
+    /// Microcode Sprite2D (Wipeout 64) : image posée par la commande 0x09, puis échelle et miroirs. Même texte que F3D :
+    /// seule cette commande le distingue, 0xBE et 0xBD changent alors de sens.
+    sprite: Option<(u32, [f32; 2], [bool; 2])>,
     /// Table des couleurs de sommets de Perfect Dark (commande 0x07).
     color_base: u32,
     /// Tampon des normales de Conker (2 octets par sommet, la 3e composante est dans le drapeau du sommet).
@@ -173,21 +250,48 @@ pub struct Gfx {
     /// DKR 0x02 : table de décalages des textures animées (adresse, décalage courant, indice).
     dkr_tex: (u32, u32, u32),
     pub tmem: Vec<u8>,
-    tex_cache: std::collections::HashMap<u64, Tex>,
+    tex_cache: n64rt::Table<u64, Tex>,
     tex_octets: usize,
+    prise: Option<Prise>,
+    /// Image en cours de mise en gris, bande par bande : prochaine ligne à lire dans la copie déjà faite.
+    gris: Option<u32>,
     /// Premières et dernières coordonnées (s puis t) lues par le rectangle en cours.
     lu: Option<[[f32; 2]; 2]>,
     /// Change à chaque écriture en TMEM ; les textures déjà lues restent valables tant qu'il ne bouge pas.
     tmem_gen: u32,
     /// Dernière texture lue par tile : (tile, tmem_gen, mode TLUT, texture).
     tex_memo: [Option<(Tile, u32, u32, Tex)>; 8],
+    /// Écran large : dessins gardés dans leur découpe exacte.
+    centre: bool,
+    /// Écran large : rectangles texturés qui débordent.
+    deborde: bool,
+    /// Écran large : lignes couvertes par les étoiles en cours de tracé, et dernière liste appelée (adresse, matrice).
+    etoiles: Option<[f32; 2]>,
+    appel: (u32, [[f32; 4]; 4]),
+    /// Écran large : la dalle de panorama en cours se raccorde à sa voisine au lieu de s'arrêter à son dernier texel.
+    raccord: bool,
+    /// Écran large : marge noire du jeu, en points (large.rs).
+    marge: f32,
     /// Rien n'a changé l'état de dessin depuis le dernier triangle : le suivant rejoint le même lot.
     meme_etat: bool,
+    /// Tâche arrêtée en attendant le processeur.
+    pub attente: Option<Attente>,
+    boss: studios::Boss,
+    /// Matrice de texture de F3DAM : gSPTexture, translation, seconde ligne.
+    am: [u32; 3],
+    /// SYNC_FULL rencontré (microcode Boss).
+    sync: bool,
     pub passes: Vec<Pass>,
+    /// Tableaux de sommets rendus par le rendu, repris par les passages suivants (rien à réallouer à chaque image).
+    pub verts_libres: Vec<Vec<GpuVtx>>,
     pub tasks: u64,
     pub tris: u64,
     /// Rectangles texturés (jeux et écrans en 2D).
     pub rects: u64,
+}
+
+fn rgba16(v: u32) -> [f32; 4] {
+    [((v >> 11) & 31) as f32 / 31.0, ((v >> 6) & 31) as f32 / 31.0, ((v >> 1) & 31) as f32 / 31.0, 1.0]
 }
 
 fn rgba32(v: u32) -> [f32; 4] {
@@ -216,6 +320,25 @@ impl Gfx {
             self.scissor = [0.0, 0.0, 320.0, 240.0];
         }
     }
+    /// Registres du RDP et du microcode qui durent d'une liste à l'autre. Pris entre deux tâches : le reste est refait par la suivante.
+    pub fn etat(&mut self, f: &mut crate::etat::Flux) {
+        self.init();
+        crate::champs!(
+            f, self.seg, self.proj, self.vp_scale, self.vp_trans, self.geom, self.num_lights, self.lights, self.lookat, self.fog_mul, self.fog_off, self.tex_on, self.tex_tile,
+            self.tex_niveau, self.tex_scale, self.half1, self.half2, self.omh, self.oml, self.combine, self.prim, self.env, self.fog, self.blend, self.fill, self.prim_lod, self.prim_depth,
+            self.conv, self.scissor, self.timg, self.cimg, self.zimg, self.tiles, self.obj_mtx, self.sprite, self.color_base, self.normal_base, self.dkr_off, self.dkr_mtx, self.dkr_cur,
+            self.dkr_bill, self.dkr_vi, self.dkr_tex, self.am, self.tasks, self.tris, self.rects,
+        );
+        f.octets(&mut self.tmem);
+        if f.lire {
+            (self.ucode, self.attente, self.prise, self.lu, self.etoiles) = (None, None, None, None, None);
+            (self.mvp_dirty, self.meme_etat, self.sync) = (true, false, false);
+            self.passes.clear();
+            self.dkr_count.clear();
+            self.tmem_gen = self.tmem_gen.wrapping_add(1);
+        }
+    }
+
     fn seg(&self, a: u32) -> u32 {
         (self.seg[((a >> 24) & 15) as usize].wrapping_add(a & 0xFF_FFFF)) & 0x7F_FFFF
     }
@@ -232,6 +355,11 @@ fn rd8(h: &Host, a: u32) -> u8 {
 }
 
 /// Repère le microcode par le texte de sa section de données.
+/// Table de découpe des données du microcode : (1, 0, 0, r), (0, 1, 0, r)… où r est le rapport de gSPClipRatio.
+fn coupe_au_cadre(h: &Host, data: u32) -> bool {
+    (0..0x200).step_by(8).any(|k| [0, 4, 8, 12].map(|o| rd32(h, data + k + o)) == [0x1_0000, 1, 1, 1])
+}
+
 fn detect(h: &Host, data: u32, size: u32) -> Ucode {
     let n = size.clamp(0x100, 0x1000);
     let bytes: Vec<u8> = (0..n).map(|k| rd8(h, data + k)).collect();
@@ -255,13 +383,17 @@ fn detect(h: &Host, data: u32, size: u32) -> Ucode {
         Ucode::F3dex2Cbfd
     } else if t.contains("S2DEX") {
         if v2 { Ucode::S2dex2 } else { Ucode::S2dex }
+    } else if t.contains("F3DAM") {
+        Ucode::F3dam
     } else if ["F3DEX", "F3DLX", "F3DLP", "F3DZEX", "L3DEX", "F3DFLX"].iter().any(|k| t.contains(k)) {
         if v2 { Ucode::F3dex2 } else { Ucode::F3dex }
     } else if t.contains("RSP SW Version: 2.0") || t.contains("RSP Gfx ucode F3D") {
-        Ucode::F3d
+        // Même texte que F3D : c'est la table des commandes (la plus vieille des deux bases de code) qui les sépare.
+        if rd16(h, data + 0xBE) == 0x109C { Ucode::F3dbeta } else { Ucode::F3d }
     } else {
         // Microcodes sans nom : reconnus à l'empreinte de leurs données.
-        let e = bytes.iter().fold(n64rt::HASH0, |a, &b| (a ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        let empreinte = |o: &[u8]| o.iter().fold(n64rt::HASH0, |a, &b| (a ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        let e = empreinte(&bytes);
         if std::env::var_os("N64_UCODE").is_some() {
             eprintln!("[ucode] {data:08x}+{size:x} sans nom, empreinte {e:016x}");
         }
@@ -269,6 +401,11 @@ fn detect(h: &Host, data: u32, size: u32) -> Ucode {
             0xbc9b_ca51_d783_53ab => Ucode::F3dpd,
             0xe626_d05b_871d_c316 => Ucode::F3ddkr,
             0x8501_83ff_30fd_fc54 => Ucode::F3djfg,
+            0x2469_0f2a_12a6_1088 => Ucode::Turbo3d,
+            // Factor 5 annonce 0x800 octets, dont seuls les 0x100 premiers sont au microcode.
+            _ if empreinte(&bytes[..0x100]) == 0x710a_4c04_d8d1_5db9 => Ucode::F5rogue,
+            0xe635_56bd_c608_0fc2 | 0x2c4b_b7c3_de27_e2f1 => Ucode::F5naboo,
+            0x891b_6086_0e80_688d => Ucode::Boss,
             _ => Ucode::Unknown,
         }
     }
@@ -288,6 +425,7 @@ fn load_ucode(g: &mut Gfx, h: &Host, w0: u32, w1: u32) {
         if u != Ucode::Unknown {
             g.ucode_addr = code;
             g.ucode = Some(u);
+            g.cadre_defaut = coupe_au_cadre(h, g.seg(g.half1));
         }
     }
 }
@@ -298,8 +436,13 @@ pub fn task(h: &mut Host) {
     let udata = sp(h, 0xFD8) & 0x7F_FFFF;
     let usz = sp(h, 0xFDC);
     let dl = sp(h, 0xFF0) & 0x7F_FFFF;
+    // Tâche rendue au planificateur pendant une attente (OS_TASK_YIELDED) : elle reprend où elle était.
+    if sp(h, 0xFC4) & 1 != 0 && h.gfx.attente.is_some() {
+        return reprendre(h);
+    }
     let mut g = std::mem::take(&mut h.gfx);
     g.init();
+    g.attente = None;
     if g.ucode_addr != ucode || g.ucode.is_none() {
         g.ucode_addr = ucode;
         let u = detect(h, udata, usz);
@@ -307,25 +450,63 @@ pub fn task(h: &mut Host) {
             eprintln!("[gfx] microcode {u:?} (code {ucode:08x}, données {udata:08x})");
         }
         g.ucode = Some(u);
+        g.cadre_defaut = coupe_au_cadre(h, udata);
     }
     g.tasks += 1;
+    g.marge = crate::large::marge(h);
     g.mv.truncate(1);
     g.mv[0] = IDENT;
     g.mvp_dirty = true;
+    g.au_cadre = g.cadre_defaut;
     // Directions de reflet par défaut, rechargées avec les données du microcode (F3D/F3DEX 1 : s suit Y, t suit X).
     const X: [f32; 3] = [1.0, 0.0, 0.0];
     const Y: [f32; 3] = [0.0, 1.0, 0.0];
-    g.lookat = if matches!(g.ucode, Some(Ucode::F3dex2 | Ucode::F3dex2Cbfd | Ucode::S2dex2)) { [X, Y] } else { [Y, X] };
-    run_dl(&mut g, h, dl);
+    g.lookat = if matches!(g.ucode, Some(Ucode::F3dex2 | Ucode::F3dam | Ucode::F3dex2Cbfd | Ucode::S2dex2)) { [X, Y] } else { [Y, X] };
+    match g.ucode {
+        Some(Ucode::Turbo3d) => studios::turbo3d(&mut g, h, dl),
+        Some(Ucode::F5rogue) => studios::rogue(&mut g, h, dl),
+        Some(Ucode::F5naboo) => studios::naboo(&mut g, h, dl),
+        Some(Ucode::Boss) => studios::boss(&mut g, h),
+        _ => run_dl(&mut g, h, dl, Vec::new()),
+    }
+    conclure(g, h);
+}
+
+/// Le processeur a fait ce que la tâche attendait : elle continue.
+pub fn reprendre(h: &mut Host) {
+    let mut g = std::mem::take(&mut h.gfx);
+    match g.attente.take() {
+        Some(Attente::Saut(pc, pile)) => run_dl(&mut g, h, pc, pile),
+        Some(_) => studios::boss_suite(&mut g, h),
+        None => {}
+    }
+    conclure(g, h);
+}
+
+/// Fin (ou arrêt) d'une tâche : envoi au GPU et date de fin du dessin.
+fn conclure(mut g: Gfx, h: &mut Host) {
+    let saut = matches!(g.attente, Some(Attente::Saut(..)));
+    // Pas d'interruption sans synchronisation complète dans la liste : Blast Corps envoie trois tâches par image, dont une seule la porte.
+    let sync = std::mem::take(&mut g.sync) || matches!(g.ucode, None | Some(Ucode::Unknown));
     h.gfx = g;
+    if saut {
+        return;
+    }
     let t = crate::cycles();
     crate::render::submit(h);
     h.temps[2] += crate::cycles() - t;
     // Comme la console, la fin du dessin arrive plus tard (≈ 2 ms) : Banjo-Kazooie pose son drapeau
     // « image en cours » après avoir lancé la tâche et ignore une fin signalée avant.
+    if !sync {
+        return;
+    }
     if h.rsp.dp_status & 2 != 0 {
         h.io.dp_gele = true;
     } else {
+        // Le dessin de la tâche d'avant se termine toujours avant celui-ci.
+        if h.io.dp_next != u64::MAX {
+            h.raise(crate::MI_DP);
+        }
         h.io.dp_next = h.now() + h.io.vi_period / 12;
         h.avancer(h.io.dp_next);
     }
@@ -385,15 +566,20 @@ fn trace_dl() -> Option<u64> {
     *T.get_or_init(|| std::env::var("N64_DL").ok().and_then(|v| v.parse().ok()))
 }
 
-fn run_dl(g: &mut Gfx, h: &mut Host, start: u32) {
-    let mut stack: Vec<u32> = Vec::new();
+fn run_dl(g: &mut Gfx, h: &mut Host, start: u32, mut stack: Vec<u32>) {
     let mut pc = start;
     g.dkr_count.clear();
     g.brut.clear();
     g.dkr_off = (0, 0);
+    g.sprite = None;
     let mut guard = 0u32;
     g.meme_etat = false;
+    // Listes comptées en cours (G_SPECIAL_1) : adresse de fin et suite.
+    let mut comptees: Vec<(u32, u32)> = Vec::new();
     loop {
+        while let Some((_, suite)) = comptees.pop_if(|c| c.0 == pc) {
+            pc = suite;
+        }
         let u = g.ucode.unwrap_or(Ucode::Unknown);
         guard += 1;
         if guard > 300_000 {
@@ -403,23 +589,34 @@ fn run_dl(g: &mut Gfx, h: &mut Host, start: u32) {
         let w0 = rd32(h, pc);
         let w1 = rd32(h, pc + 4);
         let op = w0 >> 24;
+        let ici = pc;
         if trace_dl() == Some(h.frame as u64) {
             eprintln!("[dl] {:08x} {w0:08x} {w1:08x} pile {}", pc, stack.len());
         }
         pc += 8;
         // Seules les commandes de sommets, de triangles, de matrice et de saut laissent l'état de dessin intact.
         g.meme_etat &= match u {
-            Ucode::F3dex2 => op < 0x10,
+            Ucode::F3dex2 | Ucode::F3dam => op < 0x10,
             Ucode::F3dex2Cbfd => op < 0x20,
-            Ucode::F3d | Ucode::F3dex | Ucode::F3dpd => matches!(op, 0x01 | 0x03 | 0x04 | 0x06 | 0xB1 | 0xB5 | 0xBF),
+            Ucode::F3d | Ucode::F3dbeta | Ucode::F3dex | Ucode::F3dpd => matches!(op, 0x01 | 0x03 | 0x04 | 0x06 | 0xB1 | 0xB5 | 0xBF),
             _ => false,
         };
         if op >= 0xE4 {
             if op == 0xE4 || op == 0xE5 {
                 // Les deux commandes suivantes (RDPHALF) portent s, t, dsdx, dtdy.
-                g.half1 = rd32(h, pc + 4);
-                g.half2 = rd32(h, pc + 12);
-                pc += 16;
+                // La première manque quand s, t n'ont pas changé depuis : le microcode les garde (lettres d'All-Star Baseball).
+                // Les premiers jeux envoient les deux sous les noms B3 et B2 (Pilotwings 64).
+                // Sans la seconde, le microcode ne dessine rien (carré gris de WinBack, dont les deux mots suivent sans commande).
+                match (rd32(h, pc) >> 24, rd32(h, pc + 8) >> 24) {
+                    (0xB4 | 0xE1, _) | (0xB3, 0xB2) => {
+                        g.half1 = rd32(h, pc + 4);
+                        pc += 8;
+                    }
+                    (0xB3 | 0xF1, _) => {}
+                    _ => continue,
+                }
+                g.half2 = rd32(h, pc + 4);
+                pc += 8;
             }
             rdp_cmd(g, h, op, w0, w1);
             if g.dkr_count.is_empty() {
@@ -428,11 +625,22 @@ fn run_dl(g: &mut Gfx, h: &mut Host, start: u32) {
         }
         let go = match u {
             _ if op >= 0xE4 => true,
-            Ucode::F3dex2 | Ucode::F3dex2Cbfd => f3dex2(g, h, op, w0, w1, &mut pc, &mut stack),
+            // F3DEX2 2.08 : liste de w0 commandes, sans fin de liste (textures et modes de Cruis'n Exotica).
+            Ucode::F3dex2 if op == 0xD5 && (1..=0xFFFF).contains(&(w0 & 0xFF_FFFF)) && w1 != 0 && comptees.len() < 16 => {
+                let a = g.seg(w1);
+                comptees.push((a + (w0 & 0xFFFF) * 8, pc));
+                pc = a;
+                true
+            }
+            Ucode::F3dex2 | Ucode::F3dam | Ucode::F3dex2Cbfd => f3dex2(g, h, op, w0, w1, &mut pc, &mut stack),
             Ucode::S2dex | Ucode::S2dex2 => s2dex(g, h, op, w0, w1, &mut pc, &mut stack),
             _ => gbi1(g, h, u, op, w0, w1, &mut pc, &mut stack),
         };
         if !go {
+            return;
+        }
+        if pc == ici && matches!(op, 0x06 | 0xDE) {
+            g.attente = Some(Attente::Saut(pc, stack));
             return;
         }
         // Liste comptée (DKR 0x07) : chaque commande lue à son niveau décompte ; une liste finie avant s'efface.
@@ -470,14 +678,86 @@ fn branch(g: &Gfx, pc: &mut u32, stack: &mut Vec<u32>, w0: u32, w1: u32, at: u32
     *pc = g.seg(w1);
 }
 
+/// Écran large : panorama fait de deux dalles côte à côte (la même liste appelée deux fois, décalée de sa largeur), assez
+/// pour le 4:3 seulement. On prolonge la frise d'une dalle de chaque côté. `pc` : suite de la liste, qui annonce la seconde.
+fn panorama(g: &mut Gfx, h: &mut Host, w1: u32, pc: u32) {
+    if !crate::large::lylat_large(h) {
+        return;
+    }
+    let m = *g.mv.last().unwrap();
+    // Décalage d'une dalle à l'autre, si c'en est un.
+    let ecart = |p: [[f32; 4]; 4], n: [[f32; 4]; 4]| {
+        let d = [0, 1, 2].map(|k| n[3][k] - p[3][k]);
+        let t = (0..3).map(|k| d[k] * n[0][k]).sum::<f32>() / n[0][..3].iter().map(|v| v * v).sum::<f32>();
+        (p[..3] == n[..3] && crate::large::dalle(t)).then_some(d)
+    };
+    let (a, p) = std::mem::replace(&mut g.appel, (w1, m));
+    // Première dalle : suivent une matrice et la même liste.
+    let suite = rd32(h, pc) >> 24 == 1 && rd32(h, pc + 8) >> 24 == 6 && rd32(h, pc + 12) == w1;
+    let suivante = if suite { ecart(m, read_mtx(h, g.seg(rd32(h, pc + 4)))) } else { None };
+    if let Some(d) = suivante.filter(|_| g.scissor[1] <= g.marge) {
+        // Certains ciels s'arrêtent dans la marge du haut : dessous, le même un peu plus haut.
+        let (sc, proj) = (g.scissor, g.proj);
+        let mut r = IDENT;
+        r[3][1] = g.marge / (0.375 * g.cimg.2 as f32);
+        g.scissor[1] = 0.0;
+        g.scissor[3] = sc[1];
+        g.proj = mul(&proj, &r);
+        dalles(g, h, w1, m, d, &[-1.0, 0.0, 1.0, 2.0]);
+        (g.scissor, g.proj) = (sc, proj);
+    }
+    g.raccord = suivante.is_some();
+    if let Some(d) = (a == w1).then(|| ecart(p, m)).flatten() {
+        dalles(g, h, w1, m, d, &[-2.0, 1.0]);
+        g.raccord = true;
+    }
+}
+
+/// Dalles de panorama posées à `rangs` décalages de `m`.
+fn dalles(g: &mut Gfx, h: &mut Host, w1: u32, m: [[f32; 4]; 4], d: [f32; 3], rangs: &[f32]) {
+    for k in rangs {
+        g.raccord = true;
+        let mut n = m;
+        for c in 0..3 {
+            n[3][c] += k * d[c];
+        }
+        *g.mv.last_mut().unwrap() = n;
+        g.mvp_dirty = true;
+        run_dl(g, h, g.seg(w1), Vec::new());
+    }
+    *g.mv.last_mut().unwrap() = m;
+    g.mvp_dirty = true;
+}
+
+/// Écran large : fond peint d'un seul morceau à la taille du 4:3. Les côtés reçoivent son reflet, qui le continue sans
+/// couture ; le centre ne change pas. L'axe est au bord de l'image visible : certains fonds s'arrêtent juste après.
+fn miroir(g: &mut Gfx, h: &mut Host, w1: u32, agrandi: f32) {
+    let (sc, proj, w, v) = (g.scissor, g.proj, g.cimg.2 as f32, g.marge);
+    let m = w / 32.0;
+    g.centre = true;
+    for (cote, x0, x1) in [(0.0, m, w - m), (2.0 * m / w - 1.0, -w / 6.0, m), (1.0 - 2.0 * m / w, w - m, w * 7.0 / 6.0)] {
+        g.scissor = [x0, sc[1] - v, x1, sc[3] + v];
+        if cote != 0.0 {
+            let mut r = IDENT;
+            r[0][0] = -agrandi;
+            r[3][0] = (1.0 + agrandi) * cote;
+            g.proj = mul(&proj, &r);
+        }
+        g.mvp_dirty = true;
+        run_dl(g, h, g.seg(w1), Vec::new());
+    }
+    (g.scissor, g.proj, g.centre, g.mvp_dirty) = (sc, proj, false, true);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gbi1(g: &mut Gfx, h: &mut Host, u: Ucode, op: u32, w0: u32, w1: u32, pc: &mut u32, stack: &mut Vec<u32>) -> bool {
-    let ex = !matches!(u, Ucode::F3d | Ucode::F3dpd | Ucode::F3ddkr | Ucode::F3djfg);
+    let ex = !matches!(u, Ucode::F3d | Ucode::F3dbeta | Ucode::F3dpd | Ucode::F3ddkr | Ucode::F3djfg);
     let pd = u == Ucode::F3dpd;
     if matches!(u, Ucode::F3ddkr | Ucode::F3djfg) && dkr(g, h, u, op, w0, w1, pc, stack) {
         return true;
     }
-    let tri_div = if ex { 2 } else { 10 };
+    let beta = u == Ucode::F3dbeta;
+    let tri_div = if ex { 2 } else if beta { 5 } else { 10 };
     match op {
         0x00 => {}
         0x01 => {
@@ -502,11 +782,28 @@ fn gbi1(g: &mut Gfx, h: &mut Host, u: Ucode, op: u32, w0: u32, w1: u32, pc: &mut
         }
         0x04 => {
             let a = g.seg(w1);
-            let (v0, n) = if ex { (((w0 >> 16) & 0xFF) as usize / 2, ((w0 >> 10) & 0x3F) as usize) } else { (((w0 >> 16) & 0xF) as usize, (((w0 >> 20) & 0xF) + 1) as usize) };
+            let (v0, n) = if beta { (((w0 >> 16) & 0xFF) as usize / 5, ((w0 >> 9) & 0x7F) as usize) } else if ex { (((w0 >> 16) & 0xFF) as usize / 2, ((w0 >> 10) & 0x3F) as usize) } else { (((w0 >> 16) & 0xF) as usize, (((w0 >> 20) & 0xF) + 1) as usize) };
             load_vtx(g, h, a, v0, n);
         }
-        0x06 => branch(g, pc, stack, w0, w1, 16),
+        0x06 => {
+            if crate::retouches::large() {
+                if let Some(k) = crate::large::fond(h, w1, g.seg(w1)) {
+                    miroir(g, h, w1, k);
+                    return true;
+                }
+                panorama(g, h, w1, *pc);
+            }
+            branch(g, pc, stack, w0, w1, 16);
+        }
         0x07 if pd => g.color_base = g.seg(w1),
+        0x09 if !pd => g.sprite = Some((g.seg(w1), [1.0; 2], [false; 2])),
+        0xBE if g.sprite.is_some() => {
+            if let Some((_, ech, miroir)) = &mut g.sprite {
+                *ech = [w1 >> 16, w1 & 0xFFFF].map(|v| v as f32 / 1024.0);
+                *miroir = [w0 >> 8 & 0xFF != 0, w0 & 0xFF != 0];
+            }
+        }
+        0xBD if g.sprite.is_some() => sprite2d(g, h, w1),
         // TRI4 de Rare (Perfect Dark, GoldenEye en F3D) : quatre triangles, indices sur 4 bits (x et y dans w1, z dans w0).
         0xB1 if pd || u == Ucode::F3d => {
             let n = |v: u32, sh: u32| ((v >> sh) & 15) as usize;
@@ -535,14 +832,17 @@ fn gbi1(g: &mut Gfx, h: &mut Host, u: Ucode, op: u32, w0: u32, w1: u32, pc: &mut
         0xB2 => modifier_sommet(g, (w0 >> 16) & 0xFF, (w0 & 0xFFFF) as usize / 2, w1),
         0xB3 => g.half2 = w1,
         0xB4 => g.half1 = w1,
-        0xB5 if ex => {
-            let (a, b, c, d) = (((w1 >> 24) & 0xFF) as usize / 2, ((w1 >> 16) & 0xFF) as usize / 2, ((w1 >> 8) & 0xFF) as usize / 2, (w1 & 0xFF) as usize / 2);
+        0xB5 if ex || beta => {
+            let [a, b, c, d] = [24, 16, 8, 0].map(|k| ((w1 >> k) & 0xFF) as usize / tri_div);
             tri(g, h, a, b, c);
             tri(g, h, a, c, d);
         }
         0xB6 => g.geom &= !w1,
         0xB7 => g.geom |= w1,
-        0xB8 => return end_dl(pc, stack),
+        0xB8 => {
+            g.raccord = false;
+            return end_dl(pc, stack);
+        }
         0xB9 | 0xBA => {
             let shift = (w0 >> 8) & 0xFF;
             let len = w0 & 0xFF;
@@ -581,6 +881,7 @@ fn gbi1(g: &mut Gfx, h: &mut Host, u: Ucode, op: u32, w0: u32, w1: u32, pc: &mut
 fn f3dex2(g: &mut Gfx, h: &mut Host, op: u32, w0: u32, w1: u32, pc: &mut u32, stack: &mut Vec<u32>) -> bool {
     let t3 = |w: u32| (((w >> 16) & 0xFF) as usize / 2, ((w >> 8) & 0xFF) as usize / 2, (w & 0xFF) as usize / 2);
     let cb = g.ucode == Some(Ucode::F3dex2Cbfd);
+    let am = g.ucode == Some(Ucode::F3dam);
     match op {
         // TRI4 de Conker (0x10..0x1F) : douze indices sur 5 bits (GLideN64, F3DEX2CBFD_Tri4).
         0x10..=0x1F if cb => {
@@ -597,6 +898,13 @@ fn f3dex2(g: &mut Gfx, h: &mut Host, op: u32, w0: u32, w1: u32, pc: &mut u32, st
                 }
             }
         }
+        0xD7 if am => {
+            g.am[0] = w1;
+            g.tex_on = w0 & 0xFF != 0;
+            g.tex_tile = ((w0 >> 8) & 7) as usize;
+            g.tex_niveau = ((w0 >> 11) & 7) as usize;
+        }
+        0xDB if am && matches!(w0 & 0xFF_FFFF, 0x08_000C | 0x08_0010) => g.am[(w0 as usize & 0x1F) / 4 - 2] = w1,
         0xDB if cb && (w0 >> 16) & 0xFF == 0x02 => g.num_lights = (w1 / 48) as usize,
         0xDC if cb && matches!(w0 & 0xFF, 0x0A | 0x0E) => {
             let a = g.seg(w1);
@@ -818,10 +1126,29 @@ fn obj_bg(g: &mut Gfx, h: &mut Host, a: u32, scaled: bool) {
     if iw == 0 || ih == 0 || sx <= 0.0 || sy <= 0.0 {
         return;
     }
-    // Fond pris dans une image déjà dessinée (copie de l'écran sous le menu pause de Majora's Mask).
-    if siz == 2 {
-        fb_sync(g, h, img);
+    // Copie de mémoire déguisée : Resident Evil 2 recopie son image de 320 x 240 comme si elle en faisait 512 x 150, plus vite.
+    // Refaite à la largeur affichée, dans la vraie image.
+    let ecran = h.io.vi[2] & 0xFFF;
+    let (cimg, scissor) = (g.cimg, g.scissor);
+    let deguisee = !scaled && siz == 2 && iw == 512 && cimg.2 == 512 && matches!(ecran, 256..512) && (ix, iy, fx, fy) == (0.0, 0.0, 0.0, 0.0);
+    let (iw, ih, fw, fh) = if deguisee {
+        let hh = 512 * ih / ecran;
+        g.cimg.2 = ecran;
+        g.scissor = [0.0, 0.0, ecran as f32, hh as f32];
+        (ecran, hh, ecran as f32, hh as f32)
+    } else {
+        (iw, ih, fw, fh)
+    };
+    if !scaled && siz == 2 && iw == g.cimg.2 && g.zimg != 0 && g.cimg.3 == g.zimg && (ix, iy, fx, fy) == (0.0, 0.0, 0.0, 0.0) {
+        pass(g).copie_z = (0..iw * fh as u32).map(|k| crate::render::profondeur_lue(h.mem.r16(img + 2 * k))).collect();
+        (g.cimg, g.scissor) = (cimg, scissor);
+        return;
     }
+    // Un cadre plus grand que l'image agrandie est réduit à elle, jamais rempli de copies (insignes de Command & Conquer).
+    // G_BG_1CYC ne dessine pas la dernière ligne de l'image : StarCraft 64 en annonce une de trop, prise dans la mémoire voisine.
+    // Au bas de l'écran, où le téléviseur cachait ce manque, elle est gardée.
+    let bas = fy + fh.min(ih as f32 / sy) >= pass(g).height as f32 - 1.0;
+    let (fw, fh) = if scaled { (fw.min(iw as f32 / sx), fh.min(if bas { ih as f32 / sy } else { (ih as f32 / sy - 0.25).floor() })) } else { (fw, fh) };
     // shortcut: imageFlip et le filtrage entre deux bandes ne sont pas rendus, à faire si un fond le montre.
     let row = (((iw << siz) >> 1) as usize).div_ceil(8) as u32;
     let cap = if fmt == 2 { 2048 } else { 4096 } / 8;
@@ -845,10 +1172,65 @@ fn obj_bg(g: &mut Gfx, h: &mut Host, a: u32, scaled: bool) {
         while cx < cols {
             let s = (ix + cx).rem_euclid(wrap_w);
             let take_x = (wrap_w - s).min(cols - cx);
-            rect(g, h, [fx + cx / sx, y0, fx + (cx + take_x) / sx, y1], [s, t0], [s + take_x, t1], false, 0, None);
+            let (x0, x1) = (fx + cx / sx, fx + (cx + take_x) / sx);
+            rect(g, h, [x0, y0, x1, y1], [s, t0], [s + take_x, t1], false, 0, None);
+            // Écran large : image fixe à la largeur du 4:3 (maisons et ruelles d'Ocarina), continuée par son reflet.
+            if crate::retouches::large() && g.marge == 0.0 && (ix, fx, take_x) == (0.0, 0.0, wrap_w) && x1 == g.cimg.2 as f32 {
+                let k = wrap_w / 4.0;
+                g.deborde = true;
+                rect(g, h, [-k / sx, y0, 0.0, y1], [k, t0], [0.0, t1], false, 0, None);
+                rect(g, h, [x1, y0, x1 + k / sx, y1], [wrap_w, t0], [wrap_w - k, t1], false, 0, None);
+                g.deborde = false;
+            }
             cx += take_x;
         }
         done += take;
+    }
+    if deguisee {
+        (g.cimg, g.scissor) = (cimg, scissor);
+    }
+}
+
+/// gSPSprite2DDraw : morceau d'une image en RDRAM (uSprite, 24 octets) posé à l'écran, en bandes qui tiennent dans la
+/// TMEM (échelle et miroirs d'après GLideN64, gSPSprite2DBase).
+fn sprite2d(g: &mut Gfx, h: &mut Host, w1: u32) {
+    let Some((a, [ex, ey], [fx, fy])) = g.sprite else { return };
+    let u = |o: u32| rd16(h, a + o) as u32;
+    let (img, tlut) = (g.seg(rd32(h, a)), rd32(h, a + 4));
+    let (pas, w, hh, fmt, siz, os, ot) = (u(8), u(10), u(12), rd8(h, a + 14) as u32 & 7, rd8(h, a + 15) as u32 & 3, u(16), u(18));
+    if pas == 0 || w == 0 || hh == 0 || ex <= 0.0 || ey <= 0.0 {
+        return;
+    }
+    if tlut != 0 && fmt != 0 {
+        g.omh = g.omh & !0xC000 | 0x8000;
+        g.timg = (0, 2, 1, g.seg(tlut));
+        g.tiles[7] = Tile { tmem: 256, ..Tile::default() };
+        load_tlut(g, h, 0, 7 << 24 | (if siz == 0 { 15 } else { 255 }) << 14);
+    } else {
+        g.omh &= !0xC000;
+    }
+    let (px, py) = ((w1 >> 16) as i16 as f32 / 4.0, w1 as i16 as f32 / 4.0);
+    // Hauteur réduite d'un nombre entier : la console ne lit qu'une ligne sur `saut`. WCW Nitro y mêle deux images, une ligne chacune.
+    let saut = if ey >= 2.0 && ey.fract() == 0.0 { ey as u32 } else { 1 };
+    let (hh, ey) = (hh.div_ceil(saut), ey / saut as f32);
+    // Texels de 4 bits : la RDRAM se lit par octets entiers.
+    let s = if siz == 0 { os & 1 } else { 0 };
+    let ligne = ((((s + w) << siz) + 1) >> 1).div_ceil(8);
+    // RGBA32 : la moitié de chaque texel va dans chaque moitié de la TMEM.
+    let (line, place) = if siz == 3 { (ligne.div_ceil(2), 256) } else { (ligne, if fmt == 2 { 256 } else { 512 }) };
+    let par = (place / line).max(1);
+    for t in (0..hh).step_by(par as usize) {
+        let n = par.min(hh - t);
+        g.timg = (fmt, siz, pas * saut, img);
+        g.tiles[7] = Tile { fmt, siz, line, ..Tile::default() };
+        // L'image est amenée à la bonne ligne par son adresse : les coordonnées d'un tile s'arrêtent à 1023.
+        g.timg.3 += (((ot + t * saut) * pas + os - s) << siz) >> 1;
+        load_tile(g, h, 0, 7 << 24 | (s + w - 1) << 14 | (n - 1) << 2);
+        g.tiles[0] = Tile { fmt, siz, line, cms: 2, cmt: 2, lrs: (s + w - 1) << 2, lrt: (n - 1) << 2, ..Tile::default() };
+        let bord = |t: u32| py + if fy { hh - t } else { t } as f32 / ey;
+        let (s0, s1) = if fx { (s + w, s) } else { (s, s + w) };
+        let (haut, bas, t0, t1) = if fy { (bord(t + n), bord(t), n, 0) } else { (bord(t), bord(t + n), 0, n) };
+        rect(g, h, [px, haut, px + w as f32 / ex, bas], [s0 as f32, t0 as f32], [s1 as f32, t1 as f32], false, 0, None);
     }
 }
 
@@ -869,6 +1251,8 @@ fn moveword(g: &mut Gfx, idx: u32, off: u32, w1: u32, ex2: bool) {
             }
         }
         0x02 => g.num_lights = if ex2 { (w1 / 24) as usize } else { (w1.wrapping_sub(0x8000_0000) / 32).saturating_sub(1) as usize },
+        // G_MW_CLIP : quatre réglages, toujours donnés ensemble.
+        0x04 => g.au_cadre = w1 & 0xFFFF == 1 || off != 4 && g.au_cadre,
         0x06 => g.seg[((off >> 2) & 15) as usize] = w1 & 0xFF_FFFF,
         // G_MW_POINTS (F3D) : gSPModifyVertex, 40 octets par sommet.
         0x0C if !ex2 => modifier_sommet(g, off % 40, off as usize / 40, w1),
@@ -924,8 +1308,10 @@ fn read_lookat(h: &Host, a: u32) -> [f32; 3] {
 
 fn viewport(g: &mut Gfx, h: &Host, a: u32) {
     let s = |o: u32| rd16(h, a + o) as i16 as f32 / 4.0;
-    g.vp_scale = [s(0), s(2), s(4)];
-    g.vp_trans = [s(8), s(10), s(12)];
+    // x et y en quarts de point, z de 0 à 1023.
+    g.vp_scale = [s(0), s(2), s(4) * 4.0];
+    g.vp_trans = [s(8), s(10), s(12) * 4.0];
+    g.meme_etat = false;
 }
 
 fn read_mtx(h: &Host, a: u32) -> [[f32; 4]; 4] {
@@ -967,8 +1353,11 @@ struct GeomBits {
     smooth: u32,
 }
 fn geom_bits(u: Ucode) -> GeomBits {
-    if matches!(u, Ucode::F3dex2 | Ucode::F3dex2Cbfd) {
+    if matches!(u, Ucode::F3dex2 | Ucode::F3dam | Ucode::F3dex2Cbfd) {
         GeomBits { zbuf: 1, shade: 4, cull_front: 0x200, cull_back: 0x400, fog: 0x10000, lighting: 0x20000, texgen: 0x40000, texgen_lin: 0x80000, smooth: 0x20_0000 }
+    } else if matches!(u, Ucode::F5rogue | Ucode::F5naboo) {
+        // Le bit 0x1000 y coupe la correction de perspective ; pas d'éclairage ni de reflets.
+        GeomBits { zbuf: 1, shade: 4, cull_front: 0, cull_back: 0x2000, fog: 0x10000, lighting: 0, texgen: 0, texgen_lin: 0, smooth: if u == Ucode::F5naboo { 4 } else { 0x200 } }
     } else {
         GeomBits { zbuf: 1, shade: 4, cull_front: 0x1000, cull_back: 0x2000, fog: 0x10000, lighting: 0x20000, texgen: 0x40000, texgen_lin: 0x80000, smooth: 0x200 }
     }
@@ -1011,6 +1400,13 @@ fn load_vtx(g: &mut Gfx, h: &Host, a: u32, v0: usize, n: usize) {
         ];
         let mut color = rgba32(c);
         let mut st = [s * g.tex_scale[0] / 32.0, t * g.tex_scale[1] / 32.0];
+        if g.ucode == Some(Ucode::F3dam) {
+            // s et t = matrice 2 x 2 (virgule fixe, doublée) fois (s, t) du sommet, plus une translation.
+            let p = |m: u32, k: u32| (m >> k) as i16 as i32;
+            let axe = |m: u32, d: i32| ((p(m, 16) * s as i32 + p(m, 0) * t as i32) * 2 + 0x8000 >> 16) + d;
+            let [a, tr, b] = g.am;
+            st = [axe(a, p(tr, 16)) as f32 / 32.0, axe(b, p(tr, 0)) as f32 / 32.0];
+        }
         let cb = g.ucode == Some(Ucode::F3dex2Cbfd);
         if g.geom & b.lighting != 0 {
             let (nx, ny, nz) = if cb {
@@ -1034,7 +1430,7 @@ fn load_vtx(g: &mut Gfx, h: &Host, a: u32, v0: usize, n: usize) {
             // shortcut: lumières ponctuelles de Conker (position, atténuation, COORD_MOD) non rendues, à faire après la géométrie.
             let dir = if cb { &g.lights[nl.saturating_sub(1)..nl] } else { &g.lights[..nl] };
             // G_LIGHTING_POSITIONAL (F3DEX2) : les lumières dont kc n'est pas nul ont une position, pas une direction.
-            let posl = g.ucode == Some(Ucode::F3dex2) && g.geom & 0x40_0000 != 0;
+            let posl = matches!(g.ucode, Some(Ucode::F3dex2 | Ucode::F3dam)) && g.geom & 0x40_0000 != 0;
             for li in dir {
                 let i = if posl && li[9] != 0.0 {
                     let w = [0, 1, 2].map(|j| x * mv[0][j] + y * mv[1][j] + z * mv[2][j] + mv[3][j]);
@@ -1191,12 +1587,21 @@ fn pass(g: &mut Gfx) -> &mut Pass {
         None => true,
     };
     if need {
-        g.passes.push(Pass { cimg: addr, width: width.max(1), height: 1, fmt, siz, zimg: g.zimg, verts: Vec::new(), draws: Vec::new(), clear: None, clear_depth: false });
+        let verts = g.verts_libres.pop().unwrap_or_default();
+        g.passes.push(Pass { cimg: addr, width: width.max(1), height: 1, fmt, siz, zimg: g.zimg, verts, draws: Vec::new(), clear: None, clear_depth: Vec::new(), copie_z: Vec::new(), efface: [0.0; 4], marge: g.marge, cadre: [0.0, width as f32] });
     }
-    let sc = g.scissor[3].max(1.0) as u32;
+    // Marge recouverte : l'image va jusqu'à sa dernière ligne, même si la découpe du jeu s'arrête avant.
+    let sc = g.scissor[3].max(if g.marge > 0.0 { width as f32 * 0.75 } else { 1.0 }) as u32;
     let zimg = g.zimg;
     let p = g.passes.last_mut().unwrap();
-    p.height = p.height.max(sc);
+    if sc > p.height {
+        // Les sommets déjà rangés sont rapportés à la nouvelle hauteur.
+        let r = p.height as f32 / sc as f32;
+        for v in &mut p.verts {
+            v.pos[1] = v.pos[3] - (v.pos[3] - v.pos[1]) * r;
+        }
+        p.height = sc;
+    }
     p.zimg = zimg;
     p
 }
@@ -1222,7 +1627,9 @@ fn state(g: &mut Gfx, _h: &Host, rect: bool, tile: usize) -> DrawState {
     let sert = if textured { texels_utiles(g.combine, cycle) } else { [false; 2] };
     // Niveaux de détail : les deux textures du combineur viennent alors de la même pyramide.
     let mip = if sert != [false; 2] && !rect { mipmap(g, tile) } else { None };
-    let tex1 = if sert[1] && mip.is_none() { tex(g, (tile + 1) & 7) } else { None };
+    // Niveaux de détail activés mais un seul niveau : le RDP lit deux fois ce niveau, le tile suivant n'est pas réglé (Boss).
+    let seul = !rect && (g.omh >> 16) & 7 == 1 && g.tex_niveau == 0;
+    let tex1 = if sert[1] && mip.is_none() { tex(g, if seul { tile } else { (tile + 1) & 7 }) } else { None };
     let tex0 = mip.or_else(|| if sert[0] { tex(g, tile) } else { None });
     DrawState {
         combine: g.combine,
@@ -1234,12 +1641,24 @@ fn state(g: &mut Gfx, _h: &Host, rect: bool, tile: usize) -> DrawState {
         blend: g.blend,
         prim_lod: g.prim_lod,
         prim_depth: g.prim_depth,
+        conv: g.conv,
         zbuf: g.geom & geom_bits(g.ucode.unwrap_or(Ucode::F3d)).zbuf != 0,
         tex: [tex0, tex1],
         scissor: g.scissor,
         rect,
+        plat_coupe: g.ucode == Some(Ucode::F3ddkr),
+        plein: false,
         solid: false,
+        borde: !rect && !g.centre,
     }
+}
+
+/// Écran large : bords de l'image (gauche, haut, droit, bas) que la découpe touche, à la marge du jeu près. Sur la largeur,
+/// seulement si elle va d'un bord à l'autre ou jusqu'au milieu (vue d'écran partagé) : un petit cadre ne déborde pas.
+pub fn bords(sc: [f32; 4], l: f32, h: f32, m: f32) -> [bool; 4] {
+    let (g, d) = (sc[0] <= m, sc[2] >= l - 1.0 - m);
+    let milieu = |x: f32| (x - l / 2.0).abs() <= 2.0;
+    [g && (d || milieu(sc[2])), sc[1] <= m, d && (g || milieu(sc[0])), sc[3] >= h - m]
 }
 
 fn push_draw(g: &mut Gfx, st: DrawState, vs: &[GpuVtx]) {
@@ -1267,14 +1686,79 @@ fn same(a: &DrawState, b: &DrawState) -> bool {
         && a.zbuf == b.zbuf
         && a.rect == b.rect
         && a.solid == b.solid
+        && a.plein == b.plein
+        && a.borde == b.borde
         && a.scissor == b.scissor
         && a.prim_depth == b.prim_depth
         && a.prim_lod == b.prim_lod
+        && a.conv == b.conv
         && a.tex.iter().zip(b.tex.iter()).all(|(x, y)| match (x, y) {
             (None, None) => true,
             (Some((t, a)), Some((u, b))) => t.key == u.key && a == b,
             _ => false,
         })
+}
+
+/// Écran large : un triangle 2D texturé qui va d'un bord à l'autre de l'image (fond, cache) va jusqu'aux nouveaux bords ;
+/// couleurs et textures sont prolongées. Vrai si le triangle a été étendu. En 4:3, tout bord 2D qui tombe dans le dernier
+/// pixel de la console le couvre en entier, comme avec le RDP (sinon une demi-colonne n'est jamais redessinée).
+fn etendre(g: &Gfx, t: &mut [GpuVtx]) -> bool {
+    let w = g.cimg.2 as f32;
+    let large = crate::retouches::large();
+    // Sans texture, le rendu s'en charge (`voile`) ; Diddy Kong Racing garde ses menus dans le 4:3, et les jeux à marge ont leur règle.
+    if large && (!g.tex_on || g.marge > 0.0 || g.ucode == Some(Ucode::F3ddkr)) || g.scissor[0] > 1.0 || g.scissor[2] < w - 2.0 {
+        return false;
+    }
+    let q = t[0].pos[3];
+    if t.iter().any(|v| v.pos[3] != q) {
+        return false;
+    }
+    // À un pixel et demi près : les matrices en virgule fixe tombent un peu à côté.
+    let ecart = if large { 3.0 } else { 1.3 } / w;
+    let (gauche, droite) = (-1.0 + ecart, 1.0 - ecart);
+    let x = [t[0].pos[0] / q, t[1].pos[0] / q, t[2].pos[0] / q];
+    let (ng, nd) = (x.iter().filter(|&&x| x <= gauche).count(), x.iter().filter(|&&x| x >= droite).count());
+    // En large, les trois sommets sont sur les bords : étendre un triangle dont un sommet est à l'intérieur changerait ses pentes.
+    if ng + nd == 0 || large && (ng == 0 || nd == 0 || ng + nd < 3) {
+        return false;
+    }
+    let y = [t[0].pos[1] / q, t[1].pos[1] / q, t[2].pos[1] / q];
+    let det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    if det == 0.0 {
+        return false;
+    }
+    let bord = if large { crate::render::LARGE + 0.01 } else { 1.0 };
+    let pente = |a: [f32; 3]| ((a[1] - a[0]) * (y[2] - y[0]) - (a[2] - a[0]) * (y[1] - y[0])) / det;
+    let (dc, dt): ([f32; 4], [f32; 2]) = (std::array::from_fn(|i| pente([t[0].color[i], t[1].color[i], t[2].color[i]])), std::array::from_fn(|i| pente([t[0].st[i], t[1].st[i], t[2].st[i]])));
+    for (v, x) in t.iter_mut().zip(x) {
+        let n = if x <= gauche { x.min(-bord) } else if x >= droite { x.max(bord) } else { continue };
+        v.pos[0] = n * q;
+        (0..4).for_each(|i| v.color[i] = (v.color[i] + dc[i] * (n - x)).clamp(0.0, 1.0));
+        (0..2).for_each(|i| v.st[i] += dt[i] * (n - x));
+    }
+    large
+}
+
+/// Prolongé de `o` à `d`, le triangle montre-t-il une texture qui s'y répétait déjà ? Sinon la suite n'est pas du décor : une
+/// seconde copie (cache rond du canon de Super Mario 64, en miroir) ou des texels qui ne servent pas (titre de Chef's Luv Shack).
+fn repetee(t: &Tile, o: &[GpuVtx; 3], d: &[GpuVtx; 3]) -> bool {
+    [(t.cms, t.masks, t.shifts), (t.cmt, t.maskt, t.shiftt)].into_iter().enumerate().all(|(i, (cm, m, sh))| {
+        let s = o.map(|v| v.st[i]);
+        let tour = (1u32 << m) as f32 * if sh > 10 { 0.5f32.powi(16 - sh as i32) } else { (1u32 << sh) as f32 };
+        (0..3).all(|k| (d[k].st[i] - s[k]).abs() < 0.01) || cm == 0 && m != 0 && s[0].max(s[1]).max(s[2]) - s[0].min(s[1]).min(s[2]) >= 0.9 * tour
+    })
+}
+
+/// Le triangle `o` reste tel quel et son bord, pris à l'image, est tiré jusqu'à la place de `d`.
+fn rallonger(o: [GpuVtx; 3], d: [GpuVtx; 3]) -> Vec<GpuVtx> {
+    let mut v = o.to_vec();
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        let [a, b] = [i, j].map(|k| GpuVtx { pos: d[k].pos, ..o[k] });
+        if (a.pos[0] - o[i].pos[0]) * (b.pos[0] - o[j].pos[0]) > 0.0 {
+            v.extend([o[i], o[j], a, o[j], b, a]);
+        }
+    }
+    v
 }
 
 /// Cadre de découpe des microcodes : deux fois l'écran (FRUSTRATIO_2, leur réglage de départ).
@@ -1333,8 +1817,10 @@ fn tri(g: &mut Gfx, h: &Host, a: usize, b: usize, c: usize) {
     let hh = pass(g).height.max(1) as f32;
     let (vs, vt) = (g.vp_scale, g.vp_trans);
     // Sans correction de perspective (G_TP_NONE), le RDP lit les coordonnées du triangle à moitié : la division
-    // par W les double (soleil de Majora's Mask, trois bandes de 64 x 32).
-    let ks = if g.omh & 0x8_0000 == 0 { 0.5 } else { 1.0 };
+    // par W les double (soleil de Majora's Mask, trois bandes de 64 x 32). Sauf si W < 1 : relevé sur les jeux, Harvest
+    // Moon 64 (W = 0,9999) donne des coordonnées entières, Dr. Mario 64 et V-Rally (W = 1) des coordonnées doubles.
+    let sous_un = [&va, &vb, &vc].iter().all(|v| v.clip[3] > 0.0 && v.clip[3] < 1.0);
+    let ks = if g.omh & 0x8_0000 == 0 && !sous_un { 0.5 } else { 1.0 };
     let to_gpu = |v: &V| {
         let [x, y, z, w_] = v.clip;
         GpuVtx {
@@ -1345,9 +1831,13 @@ fn tri(g: &mut Gfx, h: &Host, a: usize, b: usize, c: usize) {
         }
     };
     let col = |v: &V| if shade { v.color } else { [1.0, 1.0, 1.0, v.color[3]] };
-    let fc = col(if g.ucode == Some(Ucode::F3dex2) { &va } else { &vc });
+    let fc = col(if matches!(g.ucode, Some(Ucode::F3dex2 | Ucode::F3dam | Ucode::F5rogue)) { &va } else { &vc });
     let t = [va, vb, vc].map(|v| V { color: if flat && shade { fc } else { col(&v) }, ..v });
     let dehors = t.iter().any(|v| v.clip[0].abs() > COUPE * v.clip[3] || v.clip[1].abs() > COUPE * v.clip[3]);
+    // Tout entier du même côté du cadre : la découpe n'en laisserait rien.
+    if dehors && [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)].iter().any(|&(axe, signe)| t.iter().all(|v| COUPE * v.clip[3] - signe * v.clip[axe] < 0.0)) {
+        return;
+    }
     let decoupe;
     let direct;
     let out: &[GpuVtx] = if dehors {
@@ -1358,8 +1848,22 @@ fn tri(g: &mut Gfx, h: &Host, a: usize, b: usize, c: usize) {
         }
         &decoupe
     } else {
-        direct = t.map(|v| to_gpu(&v));
-        &direct
+        let o = t.map(|v| to_gpu(&v));
+        let mut d = o;
+        // Écran large, vue en train de s'ouvrir : le fond uni qui la remplit la suit au-delà de ses bords (voir `retrait` dans render.rs).
+        let (x0, x1) = (vt[0] - vs[0].abs(), vt[0] + vs[0].abs());
+        if g.au_cadre && x0 > 0.0 && x1 < w && crate::retouches::large() && crate::retouches::retrecit() && (!g.tex_on || texels_utiles(g.combine, (g.omh >> 20) & 3) == [false; 2]) && t.iter().all(|v| v.clip[3] == va.clip[3] && v.clip[0].abs() >= 0.97 * v.clip[3]) {
+            for (d, v) in d.iter_mut().zip(&t) {
+                d.pos[0] += v.clip[0] * vs[0] / w * 2.0;
+            }
+        }
+        if etendre(g, &mut d) && g.tex_on && !repetee(&g.tiles[g.tex_tile], &o, &d) {
+            decoupe = rallonger(o, d);
+            &decoupe
+        } else {
+            direct = d;
+            &direct
+        }
     };
     if g.meme_etat {
         if let Some(p) = g.passes.last_mut() {
@@ -1370,7 +1874,19 @@ fn tri(g: &mut Gfx, h: &Host, a: usize, b: usize, c: usize) {
             }
         }
     }
-    let st = state(g, h, false, g.tex_tile);
+    let mut st = state(g, h, false, g.tex_tile);
+    // Vue plus petite que la découpe (fenêtre d'ouverture des courses de Mario Kart 64, vues à 2, 3 et 4 joueurs). En écran large,
+    // une vue qui s'arrête à quelques points du bord déborde comme les autres.
+    if g.au_cadre && g.marge == 0.0 {
+        let (sc, dx, dy) = (st.scissor, vs[0].abs(), vs[1].abs());
+        // (celle d'un jeu qui l'ouvre peu à peu déborde à proportion : `retrait` dans render.rs).
+        let m = if crate::retouches::large() && !crate::retouches::retrecit() { 16.0 } else { 0.0 };
+        let (x0, x1) = (vt[0] - dx, vt[0] + dx);
+        st.scissor = [if x0 > m { sc[0].max(x0) } else { sc[0] }, sc[1].max(vt[1] - dy), if x1 < w - m { sc[2].min(x1) } else { sc[2] }, sc[3].min(vt[1] + dy)];
+        if st.scissor[0] >= st.scissor[2] || st.scissor[1] >= st.scissor[3] {
+            return;
+        }
+    }
     push_draw(g, st, out);
     g.meme_etat = true;
 }
@@ -1455,13 +1971,27 @@ fn tri_rdp(g: &mut Gfx, h: &Host, m: &[u32]) {
 }
 
 /// Rectangle 2D en pixels, coordonnées de texture aux coins (s0,t0) et (s1,t1).
-fn rect(g: &mut Gfx, h: &Host, r: [f32; 4], st0: [f32; 2], st1: [f32; 2], flip: bool, tile: usize, solid: Option<[f32; 4]>) {
+fn rect(g: &mut Gfx, h: &Host, mut r: [f32; 4], mut st0: [f32; 2], mut st1: [f32; 2], flip: bool, tile: usize, solid: Option<[f32; 4]>) {
+    // Bord gauche après le droit (x négatif replié sur 12 bits : lettres sorties à gauche dans Diddy Kong Racing) : le RDP ne dessine rien.
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return;
+    }
+    // Rectangle fini un quart de point trop tôt (largeur x 4 - 1) : la console couvre ce dernier point en entier. Agrandie, l'image
+    // montrait le fond entre deux carreaux (quadrillage noir sur le ciel de Mega Man 64).
+    for k in 0..2 {
+        if r[k].fract() == 0.0 && r[k + 2].fract() == 0.75 {
+            let c = if flip { 1 - k } else { k };
+            st1[c] += (st1[c] - st0[c]) / (r[k + 2] - r[k]) * 0.25;
+            r[k + 2] += 0.25;
+        }
+    }
     g.lu = Some([0, 1].map(|k| [st0[k].min(st1[k]), st0[k].max(st1[k])]));
     let mut st = state(g, h, solid.is_none(), tile);
     g.lu = None;
     if solid.is_none() {
         g.rects += 1;
     }
+    st.plein = r[0] <= st.scissor[0] + 1.0 && r[2] >= st.scissor[2] - 2.0;
     if let Some(c) = solid {
         st.tex = [None, None];
         st.solid = true;
@@ -1469,6 +1999,63 @@ fn rect(g: &mut Gfx, h: &Host, r: [f32; 4], st0: [f32; 2], st1: [f32; 2], flip: 
     }
     let w = g.cimg.2.max(1) as f32;
     let hh = pass(g).height.max(1) as f32;
+    let aplat = st.tex.iter().all(|t| t.is_none());
+    // Effacement avec la marge cachée par le téléviseur (Space Station Silicon Valley, WinBack) : il efface aussi les côtés de l'écran large.
+    if solid.is_some() && crate::retouches::large() && g.marge == 0.0 && w >= 256.0 && r[0] <= 0.08 * w && r[2] >= 0.92 * w && r[3] - r[1] >= 0.8 * hh {
+        (r[0], r[2], st.plein) = (r[0].min(0.0), r[2].max(w), true);
+    }
+    // Aplat d'une moitié d'écran, du milieu au bord (case noire à 3 joueurs dans Diddy Kong Racing, éclairs et fondus de chaque vue à
+    // 3 et 4 joueurs dans Mario Kart 64) : il ne se prolonge que de ce côté.
+    if aplat && !st.plein && r[3] - r[1] >= hh / 4.0 {
+        let (sc, demi) = (st.scissor, |x: f32| (x - w / 2.0).abs() <= 2.0);
+        if demi(r[0]) && r[2] >= sc[2] - 2.0 && sc[2] >= w - 1.0 {
+            (st.scissor[0], st.plein) = (sc[0].max(r[0]), true);
+        } else if demi(r[2]) && r[0] <= sc[0] + 1.0 && sc[0] <= 1.0 {
+            (st.scissor[2], st.plein) = (sc[2].min(r[2]), true);
+        }
+    }
+    // Le dernier point d'une ligne n'est pas couvert par les voiles tracés de 0 à 319 : le téléviseur le cachait.
+    if aplat && r[0] <= 0.0 && r[2] >= w - 1.0 {
+        r[2] = r[2].max(w);
+        if r[3] >= hh - 1.0 {
+            r[3] = r[3].max(hh);
+        }
+    }
+    // Copie de l'écran, d'un bord à l'autre : elle emporte les côtés de l'écran large.
+    let copie = crate::retouches::large() && g.marge == 0.0 && !flip && r[0] <= 0.0 && r[2] >= w - 1.0 && matches!(&st.tex[0], Some((Tex { cible: Some(_), .. }, _)));
+    // Texture qui se répète sur tout l'écran, ou voile translucide taillé dans une texture qui boucle (tempête de sable d'Ocarina
+    // of Time) : elle continue de chaque côté.
+    let voile = g.oml & 0x4040 == 0x4040;
+    let repete = |t: &Tile| t.cms & 2 == 0 && t.masks != 0 && (st1[0] - st0[0]).abs() >= if voile { 0.0 } else { 1.5 } * (1u32 << t.masks) as f32 * if t.shifts > 10 { 0.5f32.powi(16 - t.shifts as i32) } else { (1u32 << t.shifts) as f32 };
+    let motif = crate::retouches::large() && g.marge == 0.0 && !flip && r[0] <= 0.0 && r[2] >= w - 1.0 && st.tex[0].is_some() && repete(&g.tiles[tile]) && (st.tex[1].is_none() || repete(&g.tiles[(tile + 1) & 7]));
+    if copie || motif {
+        let k = (st1[0] - st0[0]) / (r[2] - r[0]);
+        (st0[0], st1[0], r[0], r[2]) = (st0[0] - k * w, st1[0] + k * w, r[0] - w, r[2] + w);
+    }
+    st.borde = aplat || copie || motif || g.deborde || (r[0] < 0.0 || r[2] > w + 1.0) && crate::large::entrent_du_bord(h);
+    // Marge recouverte : un aplat qui couvre toute sa découpe (fond, fondu, flash) la suit jusqu'aux bords de l'image ; celui
+    // d'une vue d'écran partagé (une demi-largeur, depuis le bord même) la suit de son côté.
+    if aplat && g.marge > 0.0 {
+        let (sc, m, c) = (g.scissor, g.marge, r);
+        let [ga, ha, dr, ba] = bords(sc, w, hh, m);
+        // Les jeux arrêtent souvent leurs voiles un point avant la fin de la découpe.
+        let (haut, bas) = (c[1] <= sc[1].max(m), c[3] >= sc[3].min(hh - m) - 1.0);
+        let tout = c[0] <= sc[0].max(m) && c[2] >= sc[2].min(w - m) - 1.0;
+        let demi = c[2] - c[0] >= w * 0.45 && c[3] - c[1] >= hh * 0.4;
+        let grand = tout || demi || haut && bas;
+        if ga && (tout || demi && c[0] <= 0.0) {
+            r[0] = -w;
+        }
+        if dr && (tout || demi && c[2] >= w - 1.0) {
+            r[2] = 2.0 * w;
+        }
+        if ha && haut && grand {
+            r[1] = c[1].min(0.0);
+        }
+        if ba && bas && grand {
+            r[3] = c[3].max(hh);
+        }
+    }
     let z = if (g.oml >> 2) & 1 != 0 { g.prim_depth } else { 0.0 };
     let (s0, t0, s1, t1) = (st0[0], st0[1], st1[0], st1[1]);
     let lim = [s0.max(s1), t0.max(t1)];
@@ -1495,11 +2082,23 @@ fn quad(g: &mut Gfx, h: &Host, p: [[f32; 2]; 4], st: [[f32; 2]; 4], tile: usize)
 
 fn rdp_cmd(g: &mut Gfx, h: &mut Host, op: u32, w0: u32, w1: u32) {
     let cycle = (g.omh >> 20) & 3;
+    if g.etoiles.is_some() && !matches!(op, 0xE7 | 0xF6 | 0xF7) {
+        let [y0, y1] = g.etoiles.take().unwrap();
+        for (x, y, c) in crate::large::etoiles(h, y0, y1) {
+            rect(g, h, [x, y, x + 1.0, y + 1.0], [0.0; 2], [0.0; 2], false, 0, Some(rgba16(c >> 16)));
+        }
+    }
+    // Abscisse d'un rectangle. Sorti à gauche, il se replie sur 12 bits et le RDP ne le dessine pas ; en écran large, il s'y voit.
+    let abscisse = |m: u32| {
+        let x = ((m >> 12) & 0xFFF) as f32 / 4.0;
+        if x >= 512.0 && crate::large::entrent_du_bord(h) { x - 1024.0 } else { x }
+    };
     match op {
+        0xE9 => g.sync = true,
         0xE4 | 0xE5 => {
-            let (mut lrx, mut lry) = (((w0 >> 12) & 0xFFF) as f32 / 4.0, (w0 & 0xFFF) as f32 / 4.0);
+            let (mut lrx, mut lry) = (abscisse(w0), (w0 & 0xFFF) as f32 / 4.0);
             let tile = ((w1 >> 24) & 7) as usize;
-            let (ulx, uly) = (((w1 >> 12) & 0xFFF) as f32 / 4.0, (w1 & 0xFFF) as f32 / 4.0);
+            let (ulx, uly) = (abscisse(w1), (w1 & 0xFFF) as f32 / 4.0);
             let s = (g.half1 >> 16) as i16 as f32 / 32.0;
             let t = (g.half1 & 0xFFFF) as i16 as f32 / 32.0;
             let mut dsdx = (g.half2 >> 16) as i16 as f32 / 1024.0;
@@ -1514,9 +2113,38 @@ fn rdp_cmd(g: &mut Gfx, h: &mut Host, op: u32, w0: u32, w1: u32) {
             let flip = op == 0xE5;
             let (wx, wy) = (lrx - ulx, lry - uly);
             let (s1, t1) = if flip { (s + dsdx * wy, t + dtdy * wx) } else { (s + dsdx * wx, t + dtdy * wy) };
+            let w = g.cimg.2 as f32;
+            if !flip && ulx <= 0.0 && lrx >= w * 0.95 && crate::large::images_peintes(h) {
+                // Image de fond peinte depuis le bord et à la largeur du 4:3 : son reflet la continue de chaque côté.
+                g.deborde = true;
+                let (x1, s1) = (lrx.min(w), s + dsdx * (lrx.min(w) - ulx));
+                rect(g, h, [2.0 * ulx - x1, uly, ulx, lry], [s1, t], [s, t1], false, tile, None);
+                rect(g, h, [x1, uly, 2.0 * x1 - ulx, lry], [s1, t], [s, t1], false, tile, None);
+                g.deborde = false;
+            }
             rect(g, h, [ulx, uly, lrx, lry], [s, t], [s1, t1], flip, tile, None);
         }
-        0xED => g.scissor = [((w0 >> 12) & 0xFFF) as f32 / 4.0, (w0 & 0xFFF) as f32 / 4.0, ((w1 >> 12) & 0xFFF) as f32 / 4.0, (w1 & 0xFFF) as f32 / 4.0],
+        0xEC => {
+            let v = ((w0 as u64) << 32) | w1 as u64;
+            g.conv = [45, 36, 27, 18, 9, 0].map(|b| ((v >> b << 23) as u32 as i32) >> 23);
+            // Les textures YUV déjà lues sont à convertir de nouveau.
+            g.tmem_gen = g.tmem_gen.wrapping_add(1);
+        }
+        0xED => {
+            g.scissor = [((w0 >> 12) & 0xFFF) as f32 / 4.0, (w0 & 0xFFF) as f32 / 4.0, ((w1 >> 12) & 0xFFF) as f32 / 4.0, (w1 & 0xFFF) as f32 / 4.0];
+            // Bords repliés sur 12 bits : une découpe élargie par les retouches sort du 4:3 à gauche, parfois tout entière (salles
+            // de GoldenEye).
+            if g.scissor[0] >= 960.0 && g.cimg.2 <= 640 && crate::retouches::large() {
+                g.scissor[0] -= 1024.0;
+                // Le bord élargi vaut 54 points quelle que soit l'image ; celle du générique de GoldenEye en a 440 de large.
+                if g.scissor[0] <= -54.0 {
+                    g.scissor[0] = g.scissor[0].min(g.cimg.2 as f32 / -6.0);
+                }
+                if g.scissor[2] >= 960.0 {
+                    g.scissor[2] -= 1024.0;
+                }
+            }
+        }
         0xEE => g.prim_depth = ((w1 >> 16) & 0x7FFF) as f32 / 32767.0,
         0xEF => {
             g.omh = w0 & 0xFF_FFFF;
@@ -1556,10 +2184,13 @@ fn rdp_cmd(g: &mut Gfx, h: &mut Host, op: u32, w0: u32, w1: u32) {
             t.shiftt = (w1 >> 10) & 0xF;
             t.cms = (w1 >> 8) & 3;
             t.masks = (w1 >> 4) & 0xF;
+            if g.raccord && t.masks != 0 {
+                t.cms = 0;
+            }
             t.shifts = w1 & 0xF;
         }
         0xF6 => {
-            let mut r = [((w1 >> 12) & 0xFFF) as f32 / 4.0, (w1 & 0xFFF) as f32 / 4.0, ((w0 >> 12) & 0xFFF) as f32 / 4.0, (w0 & 0xFFF) as f32 / 4.0];
+            let mut r = [abscisse(w1), (w1 & 0xFFF) as f32 / 4.0, abscisse(w0), (w0 & 0xFFF) as f32 / 4.0];
             if cycle >= 2 {
                 r[2] += 1.0;
                 r[3] += 1.0;
@@ -1581,11 +2212,6 @@ fn rdp_cmd(g: &mut Gfx, h: &mut Host, op: u32, w0: u32, w1: u32) {
         0xFC => g.combine = ((w0 as u64 & 0xFF_FFFF) << 32) | w1 as u64,
         0xFD => {
             g.timg = ((w0 >> 21) & 7, (w0 >> 19) & 3, (w0 & 0xFFF) + 1, g.seg(w1));
-            // Seules les textures 16 bits relisent l'image dessinée : une adresse de palette 8 bits qui y tombe est
-            // un pointeur pas encore posé (ciel de Majora's Mask pendant un chargement).
-            if g.timg.1 == 2 {
-                fb_sync(g, h, g.timg.3);
-            }
             if g.dkr_tex.0 != 0 {
                 if g.timg.0 == 0 {
                     g.dkr_tex.1 = rd16(h, g.dkr_tex.0 + g.dkr_tex.2 * 2) as u32;
@@ -1604,8 +2230,7 @@ fn rdp_cmd(g: &mut Gfx, h: &mut Host, op: u32, w0: u32, w1: u32) {
 /// Rectangle en mode remplissage : effacement de l'image (ou du tampon de profondeur).
 fn fill(g: &mut Gfx, h: &Host, r: [f32; 4]) {
     let c = if g.cimg.1 == 2 {
-        let v = g.fill >> 16;
-        [((v >> 11) & 31) as f32 / 31.0, ((v >> 6) & 31) as f32 / 31.0, ((v >> 1) & 31) as f32 / 31.0, 1.0]
+        rgba16(g.fill >> 16)
     } else {
         rgba32(g.fill)
     };
@@ -1615,96 +2240,153 @@ fn fill(g: &mut Gfx, h: &Host, r: [f32; 4]) {
     // Z commencé avant l'image effacée : écran partagé de GoldenEye, dont le bas partage la mémoire Z du haut.
     let decale = g.cimg.3.wrapping_sub(g.zimg) < g.cimg.2 * 2 * 240 && g.fill == 0xFFFC_FFFC;
     let is_depth = g.zimg != 0 && (g.cimg.3 == g.zimg || decale);
+    let coupe = [r[0].max(sc[0]), r[1].max(sc[1]), r[2].min(sc[2]), r[3].min(sc[3])];
+    let ligne = (g.cimg.3.saturating_sub(g.zimg) / (g.cimg.2 * 2).max(1)) as f32;
     let p = pass(g);
     if is_depth {
-        p.clear_depth = true;
+        p.clear_depth.push([coupe[0], coupe[1] + ligne, coupe[2], coupe[3] + ligne]);
         return;
     }
     if full && p.draws.is_empty() {
-        p.clear = Some(c);
+        (p.clear, p.efface) = (Some(c), coupe);
         return;
     }
     rect(g, h, r, [0.0; 2], [0.0; 2], false, 0, Some(c));
+    if r[2] - r[0] == 1.0 && r[3] - r[1] == 1.0 && crate::large::lylat_large(h) {
+        let e = g.etoiles.get_or_insert([r[1]; 2]);
+        *e = [e[0].min(r[1]), e[1].max(r[1])];
+    }
 }
 
 // ---------------------------------------------------------------- TMEM et textures
 
-/// Une texture lue dans une image déjà dessinée : on termine les dessins en attente puis on recopie l'image en RDRAM.
-fn fb_sync(g: &mut Gfx, h: &mut Host, addr: u32) {
-    if h.no_gpu {
+/// Avant un chargement en TMEM : ce qui en vient d'une image dessinée est recopié en RDRAM (dessins en attente compris).
+/// Seulement pour des texels de la taille de ses points : une palette 8 bits qui tombe dans l'écran est un pointeur pas encore
+/// posé (ciel de Majora's Mask pendant un chargement).
+fn prendre(g: &mut Gfx, h: &mut Host, src: u32, len: u32, tmem: u32, line: u32, taille: [u32; 2]) {
+    let siz = g.timg.1;
+    let mots = (line * taille[1]).max(1);
+    if g.prise.as_ref().is_some_and(|p| tmem < p.tmem + p.mots && p.tmem < tmem + mots) {
+        g.prise = None;
+    }
+    let fin = (src + len.max(1) - 1).min(0x7F_FFFF);
+    if h.no_gpu || src > fin {
         return;
     }
-    let pend = g.passes.iter().any(|p| p.siz == 2 && !p.draws.is_empty() && addr >= p.cimg && addr < p.cimg + p.width * 2 * p.height);
-    if pend {
+    if siz == 2 && g.timg.0 == 2 && mettre_en_gris(g, h, src, len, tmem) {
+        return;
+    }
+    if g.passes.iter().any(|p| p.siz == siz && (!p.draws.is_empty() || p.clear.is_some()) && fin >= p.cimg && src < p.cimg + ((p.width * p.height) << siz >> 1)) {
         h.gfx.passes = std::mem::take(&mut g.passes);
         crate::render::submit(h);
     }
-    let Some(lignes) = h.renderer.as_mut().and_then(|r| r.fb_natif(addr, &h.mem)) else { return };
-    if trace_dl() == Some(h.frame as u64) || std::env::var_os("N64_FBDBG").is_some() {
-        eprintln!("[fb] image {} : relecture de {} lignes (texture {addr:x}, en attente {pend})", h.frame, lignes.len());
+    let Some(r) = h.renderer.as_mut() else { return };
+    let pages = (src >> n64rt::PAGE_SHIFT) as usize..=(fin >> n64rt::PAGE_SHIFT) as usize;
+    for p in pages.clone() {
+        h.mem.verifier(p);
+        if crate::mem::a_relire(h.mem.veille[p]) && r.taille(p) == Some(siz) {
+            r.relire(&mut h.mem, p);
+        }
     }
-    for (debut, px) in lignes {
-        for (k, &v) in px.iter().enumerate() {
-            let a = (debut + k as u32 * 2) & 0x7F_FFFE;
-            let sh = 16 - 8 * (a & 2);
-            let m = h.mem.r32(a & !3);
-            h.mem.w32(a & !3, m & !(0xFFFF << sh) | (v as u32) << sh);
+    if siz == 2 && pages.into_iter().all(|p| h.mem.veille[p] != 0) {
+        if let Some(cible) = r.origine(src).filter(|(c, _)| c.1 == g.timg.2) {
+            g.prise = Some(Prise { tmem, line, mots, taille: taille.map(|v| v as f32), cible });
         }
     }
 }
 
-/// Un mot de 64 bits de la RDRAM vers la TMEM (`echange` : ligne impaire, moitiés de 32 bits échangées).
-#[inline]
-fn mot_tmem(g: &mut Gfx, h: &Host, d: usize, src: u32, echange: bool) {
-    let d = d & 0xFF8;
-    let v = if src & 3 == 0 {
-        (rd32(h, src) as u64) << 32 | rd32(h, src + 4) as u64
-    } else {
-        (0..8).fold(0, |a, b| a << 8 | rd8(h, src + b) as u64)
-    };
-    let v = if echange { v.rotate_left(32) } else { v };
-    g.tmem[d..d + 8].copy_from_slice(&v.to_be_bytes());
+/// Des lignes entières de l'image en cours de dessin, lues comme des indices de palette : le jeu la met en gris par bandes de
+/// trois lignes, chaque point de 16 bits donnant deux indices (VisMono d'Ocarina of Time). Agrandie, l'image mélangerait les deux :
+/// la carte graphique la relit entière, dans une copie faite avant la première bande.
+fn mettre_en_gris(g: &mut Gfx, h: &mut Host, src: u32, len: u32, tmem: u32) -> bool {
+    let (w, a) = (g.cimg.2, g.cimg.3);
+    let ligne = 2 * w.max(1);
+    if g.cimg.1 != 2 || src < a || (src - a) % ligne != 0 || len == 0 || len % ligne != 0 || (src - a) / ligne >= pass(g).height {
+        return false;
+    }
+    let (y, n) = ((src - a) / ligne, len / ligne);
+    if g.gris != Some(y) || y == 0 {
+        h.gfx.passes = std::mem::take(&mut g.passes);
+        crate::render::submit(h);
+        if !h.renderer.as_mut().is_some_and(|r| r.copier((a, w))) {
+            return false;
+        }
+    }
+    g.gris = Some(y + n);
+    g.prise = Some(Prise { tmem, line: ligne / 8, mots: ligne / 8 * n, taille: [w as f32, n as f32], cible: ((a, w), [0.0, y as f32]) });
+    true
 }
 
-fn load_block(g: &mut Gfx, h: &Host, w0: u32, w1: u32) {
+/// `n` mots de 64 bits de la RDRAM vers la TMEM (`echange` : ligne impaire, moitiés de 32 bits échangées).
+#[inline]
+fn mots_tmem(g: &mut Gfx, h: &Host, d: usize, src: u32, n: usize, echange: impl Fn(usize) -> bool) {
+    let d = d & 0xFF8;
+    let tourne = |k: usize, v: u64| if echange(k) { v.rotate_left(32) } else { v };
+    // Cas courant : ni repli de la TMEM, ni texture mal alignée, d'où une copie d'un seul tenant.
+    let a = (src & 0x7F_FFFF) as usize / 4;
+    if let (0, Some(de), Some(vers)) = (src & 3, h.mem.rdram.get(a..a + n * 2), g.tmem.get_mut(d..d + n * 8)) {
+        for (k, (v, s)) in vers.chunks_exact_mut(8).zip(de.chunks_exact(2)).enumerate() {
+            v.copy_from_slice(&tourne(k, (s[0] as u64) << 32 | s[1] as u64).to_be_bytes());
+        }
+        return;
+    }
+    for k in 0..n {
+        let v = (0..8).fold(0, |a, b| a << 8 | rd8(h, src + k as u32 * 8 + b) as u64);
+        let d = (d + k * 8) & 0xFF8;
+        g.tmem[d..d + 8].copy_from_slice(&tourne(k, v).to_be_bytes());
+    }
+}
+
+/// Octets de la RDRAM qui vont dans la moitié basse, puis dans la moitié haute : R V B A, ou U Y V Y.
+fn ordre(t: &Tile) -> [u32; 4] {
+    if t.fmt == 1 { [0, 2, 1, 3] } else { [0, 1, 2, 3] }
+}
+
+/// Texels rangés moitié par moitié en TMEM : RGBA32 et YUV (seize bits par texel, U et V pour deux).
+fn deux_moities(siz: u32, t: &Tile) -> bool {
+    siz == t.siz && matches!((t.fmt, siz), (0, 3) | (1, 2))
+}
+
+fn load_block(g: &mut Gfx, h: &mut Host, w0: u32, w1: u32) {
     g.tmem_gen = g.tmem_gen.wrapping_add(1);
     let t = g.tiles[((w1 >> 24) & 7) as usize];
-    let (_, siz, _, addr) = g.timg;
+    let (_, siz, width, addr) = g.timg;
     let uls = (w0 >> 12) & 0xFFF;
     let lrs = (w1 >> 12) & 0xFFF;
     let dxt = w1 & 0xFFF;
     let texels = lrs.saturating_sub(uls) + 1;
     let bytes = (((texels << siz) >> 1) as usize).min(4096);
-    let src = addr + ((uls << siz) >> 1);
+    // La ligne de départ compte aussi : F-Zero X charge ses images bande par bande avec elle.
+    let src = addr + ((((w0 & 0xFFF) * width + uls) << siz) >> 1);
     let base = (t.tmem * 8) as usize;
+    if let Some(p) = &mut g.suivi {
+        p.bloc(g.timg, ((w1 >> 24) & 7) as usize, &t, bytes as u32, dxt);
+    }
+    prendre(g, h, src, bytes as u32, t.tmem, width / 4, [width, texels / width.max(1)]);
     // dxt : une nouvelle ligne de texels tous les 2048/dxt mots de 64 bits ; les lignes impaires sont entrelacées.
-    if siz == 3 && t.siz == 3 && t.fmt == 0 {
+    if deux_moities(siz, &t) {
         // RGBA32 : rouge-vert dans la moitié basse de la TMEM, bleu-alpha à +0x800 ; dxt compte les mots de 64 bits
-        // lus en RDRAM, soit 2 texels (icônes 32 x 32 de Majora's Mask).
+        // lus en RDRAM, soit 2 texels (icônes 32 x 32 de Majora's Mask). YUV : U et V en bas, les deux Y en haut.
         let mut acc = 0u32;
-        for k in 0..(texels as usize).div_ceil(2) {
+        for k in 0..bytes.div_ceil(8) {
             let odd = (acc >> 11) & 1 == 1;
             for i in 0..2 {
                 let s4 = src + ((k * 2 + i) * 4) as u32;
                 let d = (base + k * 4 + i * 2) ^ if odd { 4 } else { 0 };
-                g.tmem[d & 0x7FF] = rd8(h, s4);
-                g.tmem[(d & 0x7FF) + 1] = rd8(h, s4 + 1);
-                g.tmem[(d & 0x7FF) | 0x800] = rd8(h, s4 + 2);
-                g.tmem[((d & 0x7FF) | 0x800) + 1] = rd8(h, s4 + 3);
+                let o = ordre(&t).map(|k| rd8(h, s4 + k));
+                g.tmem[d & 0x7FF] = o[0];
+                g.tmem[(d & 0x7FF) + 1] = o[1];
+                g.tmem[(d & 0x7FF) | 0x800] = o[2];
+                g.tmem[((d & 0x7FF) | 0x800) + 1] = o[3];
             }
             acc += dxt;
         }
         return;
     }
-    let mut acc = 0u32;
-    for k in 0..bytes.div_ceil(8) {
-        let odd = (acc >> 11) & 1 == 1;
-        mot_tmem(g, h, base + k * 8, src + (k * 8) as u32, odd);
-        acc += dxt;
-    }
+    mots_tmem(g, h, base, src, bytes.div_ceil(8), |k| (k as u32 * dxt) >> 11 & 1 == 1);
 }
 
-fn load_tile(g: &mut Gfx, h: &Host, w0: u32, w1: u32) {
+fn load_tile(g: &mut Gfx, h: &mut Host, w0: u32, w1: u32) {
     g.tmem_gen = g.tmem_gen.wrapping_add(1);
     let ti = ((w1 >> 24) & 7) as usize;
     let (_, siz, width, addr) = g.timg;
@@ -1714,33 +2396,38 @@ fn load_tile(g: &mut Gfx, h: &Host, w0: u32, w1: u32) {
     t.lrs = (w1 >> 12) & 0xFFF;
     t.lrt = w1 & 0xFFF;
     let t = *t;
+    if let Some(p) = &mut g.suivi {
+        p.tuile(g.timg, ti, &t, (g.omh >> 20) & 3 == 1);
+    }
     let (uls, ult, lrs, lrt) = (t.uls >> 2, t.ult >> 2, t.lrs >> 2, t.lrt >> 2);
     let line_bytes = (t.line * 8) as usize;
     let row = (((lrs.saturating_sub(uls) + 1) << siz) >> 1) as usize;
+    let taille = [lrs.saturating_sub(uls) + 1, lrt.saturating_sub(ult) + 1];
+    prendre(g, h, addr + (((ult * width + uls) << siz) >> 1), ((taille[1] * width) << siz) >> 1, t.tmem, t.line, taille);
     for y in 0..=lrt.saturating_sub(ult) {
         let src = addr + ((((ult + y) * width + uls) << siz) >> 1);
         let dst = (t.tmem * 8) as usize + y as usize * line_bytes;
-        if siz == 3 && t.siz == 3 && t.fmt == 0 {
-            // RGBA32 (selon le tile de chargement) : voir load_block.
+        if deux_moities(siz, &t) {
+            // RGBA32 et YUV (selon le tile de chargement) : voir load_block.
             for x in 0..row.div_ceil(8) * 2 {
                 let d = ((dst + x * 2) ^ if y & 1 == 1 { 4 } else { 0 }) & 0x7FF;
                 let s4 = src + x as u32 * 4;
-                g.tmem[d] = rd8(h, s4);
-                g.tmem[d + 1] = rd8(h, s4 + 1);
-                g.tmem[d | 0x800] = rd8(h, s4 + 2);
-                g.tmem[(d | 0x800) + 1] = rd8(h, s4 + 3);
+                let o = ordre(&t).map(|k| rd8(h, s4 + k));
+                g.tmem[d] = o[0];
+                g.tmem[d + 1] = o[1];
+                g.tmem[d | 0x800] = o[2];
+                g.tmem[(d | 0x800) + 1] = o[3];
             }
             continue;
         }
         // La TMEM s'écrit par mots de 64 bits entiers : la fin du dernier mot vient aussi de la RDRAM (portraits de
         // Killer Instinct Gold, 15 texels chargés et 16 lus).
-        for x in (0..row).step_by(8) {
-            mot_tmem(g, h, dst + x, src + x as u32, y & 1 == 1);
-        }
+        mots_tmem(g, h, dst, src, row.div_ceil(8), |_| y & 1 == 1);
     }
 }
 
 fn load_tlut(g: &mut Gfx, h: &Host, w0: u32, w1: u32) {
+    g.prise = None;
     g.tmem_gen = g.tmem_gen.wrapping_add(1);
     let t = g.tiles[((w1 >> 24) & 7) as usize];
     let (_, _, width, addr) = g.timg;
@@ -1750,6 +2437,9 @@ fn load_tlut(g: &mut Gfx, h: &Host, w0: u32, w1: u32) {
     let count = (lrs.saturating_sub(uls) + 1) as usize;
     let src = addr + (ult * width + uls) * 2;
     let base = (t.tmem * 8) as usize;
+    if let Some(p) = &mut g.suivi {
+        p.tlut(h, addr, &t, count.min(256));
+    }
     for k in 0..count.min(256) {
         let v = rd16(h, src + k as u32 * 2);
         let o = (base + k * 8) & 0xFFF;
@@ -1771,9 +2461,24 @@ fn ia16(v: u16) -> [u8; 4] {
 fn tex(g: &mut Gfx, ti: usize) -> Option<(Tex, Tile)> {
     let t = g.tiles[ti];
     let mode = (g.omh >> 14) & 3;
+    // Rectangle qui reste dans ce qui vient d'être pris à une image dessinée : elle est lue sur la carte graphique, sans perte.
+    if let (Some(p), Some(lu)) = (&g.prise, g.lu) {
+        if (t.fmt, t.siz, t.tmem, t.line) == (2, 1, p.tmem, p.line) && p.cible.0 == (g.cimg.3, g.cimg.2) {
+            // Palette IA16 : le poids de l'octet fort est dans l'intensité, celui de l'octet faible dans l'alpha.
+            let pal = |i: usize, k: usize| g.tmem[0x800 + i * 8 + k] as f32 / 255.0;
+            let gris = Some([pal(0xF8, 0), pal(7, 0) + pal(0xC0, 1), pal(0x3E, 1)]);
+            return Some((Tex { key: 0x6715 + p.cible.1[1] as u64, w: p.taille[0] as u32, h: p.taille[1] as u32, niv: 1, rgba: Default::default(), hd: 0, cible: Some(p.cible), gris }, t));
+        }
+        let dans = |k: usize, d: u32| lu[k][0] - d as f32 / 4.0 >= -1.0 && lu[k][1] - d as f32 / 4.0 <= p.taille[k] + 1.0;
+        if (t.fmt, t.siz, t.tmem, t.line, t.shifts, t.shiftt) == (0, 2, p.tmem, p.line, 0, 0) && mode < 2 && p.cible.0 != (g.cimg.3, g.cimg.2) && dans(0, t.uls) && dans(1, t.ult) {
+            let ((a, w), [x, y]) = p.cible;
+            let key = [a as u64, w as u64, x.to_bits() as u64, y.to_bits() as u64].iter().fold(n64rt::HASH0, |h, v| (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29));
+            return Some((Tex { key, w: p.taille[0] as u32, h: p.taille[1] as u32, niv: 1, rgba: Default::default(), hd: 0, cible: Some(p.cible), gris: None }, t));
+        }
+    }
     let c = cotes(g, &t);
     if let Some((tile, gen, m, tx)) = &g.tex_memo[ti] {
-        if *gen == g.tmem_gen && *m == mode && *tile == t && (tx.w, tx.h) == c {
+        if *gen == g.tmem_gen && *m == mode && *tile == t && ((tx.w, tx.h) == c || tx.hd != 0) {
             return Some((tx.clone(), t));
         }
     }
@@ -1844,7 +2549,7 @@ fn cotes(g: &Gfx, t: &Tile) -> (u32, u32) {
     (w, h)
 }
 
-fn tex_tmem(g: &mut Gfx, ti: usize, (w, hh): (u32, u32)) -> Option<(Tex, Tile)> {
+fn tex_tmem(g: &mut Gfx, ti: usize, (mut w, mut hh): (u32, u32)) -> Option<(Tex, Tile)> {
     let t = g.tiles[ti];
     let line = (t.line * 8) as usize;
     let base = (t.tmem * 8) as usize;
@@ -1859,10 +2564,13 @@ fn tex_tmem(g: &mut Gfx, ti: usize, (w, hh): (u32, u32)) -> Option<(Tex, Tile)> 
     for k in (0..bytes_needed).step_by(8) {
         let o = (base + k) & 0xFF8;
         mele(u64::from_ne_bytes(g.tmem[o..o + 8].try_into().unwrap()));
-        if (t.fmt, t.siz) == (0, 3) {
+        if deux_moities(t.siz, &t) {
             let o = o ^ 0x800;
             mele(u64::from_ne_bytes(g.tmem[o..o + 8].try_into().unwrap()));
         }
+    }
+    if t.fmt == 1 {
+        mele(g.conv.iter().fold((g.omh >> 9 & 7) as u64, |a, &k| a << 9 | (k & 0x1FF) as u64));
     }
     if t.fmt == 2 || tlut_mode >= 2 {
         let (pb, n) = if t.siz == 0 { (0x800 + (t.pal as usize) * 16 * 8, 16) } else { (0x800, 256) };
@@ -1872,8 +2580,15 @@ fn tex_tmem(g: &mut Gfx, ti: usize, (w, hh): (u32, u32)) -> Option<(Tex, Tile)> 
             hs = hs.wrapping_mul(0x100_0000_01b3);
         }
     }
+    if let Some(p) = &mut g.suivi {
+        hs = (hs ^ p.lecture(&g.tiles, &t, tlut_mode)).wrapping_mul(0x100_0000_01b3);
+    }
     if let Some(tx) = g.tex_cache.get(&hs) {
         return Some((tx.clone(), t));
+    }
+    let mut hd = 0;
+    if let Some(n) = g.suivi.as_ref().and_then(|p| p.chercher(crate::h(), &t, tlut_mode)) {
+        (hd, w, hh) = n;
     }
     let mut out = vec![0u8; (w * hh * 4) as usize];
     let tm = &g.tmem;
@@ -1898,9 +2613,22 @@ fn tex_tmem(g: &mut Gfx, ti: usize, (w, hh): (u32, u32)) -> Option<(Tex, Tile)> 
                     1 => pal(rb((row + x) ^ sw) as usize),
                     _ => pal(rb((row + x * 2) ^ sw) as usize),
                 },
+                // RGBA32 : adresse prise dans la moitié basse, même pour un tile placé au-delà (eau de Diddy Kong Racing).
                 (0, 3) => {
-                    let o = (row + x * 2) ^ sw;
+                    let o = ((row + x * 2) ^ sw) & 0x7FF;
                     [rb(o), rb(o + 1), rb(o + 0x800), rb(o + 0x801)]
+                }
+                (1, 2) => {
+                    let o = (row + (x & !1)) ^ sw;
+                    let (u, v, y) = (rb(o) as i32 - 128, rb(o + 1) as i32 - 128, rb(((row + x) ^ sw) | 0x800) as i32);
+                    // Conversion du filtre de texture (formule d'Angrylion), sauf en mode « filtre seul » (TEXTCONV 6).
+                    if g.omh >> 9 & 7 == 6 {
+                        [u as u8 ^ 0x80, v as u8 ^ 0x80, y as u8, y as u8]
+                    } else {
+                        let k = |n: usize| 2 * g.conv[n] + 1;
+                        let c = |d: i32| (y + ((d + 128) >> 8)).clamp(0, 255) as u8;
+                        [c(k(0) * v), c(k(1) * u + k(2) * v), c(k(3) * u), y as u8]
+                    }
                 }
                 (0, _) | (1, _) => {
                     let o = (row + x * 2) ^ sw;
@@ -1940,7 +2668,7 @@ fn tex_tmem(g: &mut Gfx, ti: usize, (w, hh): (u32, u32)) -> Option<(Tex, Tile)> 
             out[o..o + 4].copy_from_slice(&px);
         }
     }
-    let tx = Tex { key: hs, w, h: hh, niv: 1, rgba: std::sync::Arc::new(out) };
+    let tx = Tex { key: hs, w, h: hh, niv: 1, rgba: std::sync::Arc::new(out), hd, cible: None, gris: None };
     // Décodages gardés : 64 Mo au plus.
     g.tex_octets += tx.rgba.len();
     if g.tex_octets > 64 << 20 {
@@ -1948,6 +2676,10 @@ fn tex_tmem(g: &mut Gfx, ti: usize, (w, hh): (u32, u32)) -> Option<(Tex, Tile)> 
         g.tex_octets = tx.rgba.len();
     }
     g.tex_cache.insert(hs, tx.clone());
+    if let Some((nom, c)) = g.suivi.as_mut().and_then(|p| p.a_extraire(crate::h(), &t, tlut_mode)) {
+        let x = if c == (w, hh) { tx.clone() } else { tex_tmem(g, ti, c)?.0 };
+        g.suivi.as_ref()?.extraire(nom, x);
+    }
     Some((tx, t))
 }
 

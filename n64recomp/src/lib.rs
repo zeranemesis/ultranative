@@ -100,51 +100,37 @@ pub fn ajouter(p: &mut discover::Program, img: image::Image, pc: u32) -> Vec<usi
     r
 }
 
-/// Code machine des régions `ids` compilé au plus vite sur le fil appelant (code qui manque en partie).
-pub fn compile_rapide(p: &discover::Program, ids: &[usize]) -> Result<Vec<(usize, Vec<u8>)>, String> {
-    // Le mode rapide garde chaque valeur sur la pile : une fonction de 8 000 instructions y prendrait plusieurs Mo.
-    const GRANDE: usize = 1500;
-    let (vite, bien) = (cl::isa_rapide()?, cl::isa()?);
-    let mut ctx = cranelift_codegen::Context::new();
-    let mut fctx = cranelift_frontend::FunctionBuilderContext::new();
-    ids.iter()
-        .map(|&i| {
-            let grande = p.regions[i].insns.len() > GRANDE;
-            Ok((i, cl::compile(p, i, 0, if grande { bien } else { vite }, &mut ctx, &mut fctx, grande)?))
-        })
-        .collect()
+/// Code machine d'une région. Mode rapide : bien moins de travail, code plus lent.
+fn compile_un(p: &discover::Program, i: usize, base: usize, rapide: bool, ctx: &mut cranelift_codegen::Context, fctx: &mut cranelift_frontend::FunctionBuilderContext) -> Result<Vec<u8>, String> {
+    // Le mode rapide garde chaque valeur sur la pile, 12 octets par instruction mesurés (36 Ko à la limite) ; le mode
+    // optimisé prend, lui, 160 ms pour 2 000 instructions (Katina de Lylat Wars, premier passage).
+    const GRANDE: usize = 3000;
+    let bien = !rapide || p.regions[i].insns.len() > GRANDE;
+    cl::compile(p, i, base, if bien { cl::isa()? } else { cl::isa_rapide()? }, ctx, fctx, bien)
 }
 
-/// Code machine des régions `ids`, compilé en parallèle sur tous les cœurs.
+/// Code machine des régions `ids`, compilé en parallèle.
 /// `fils` : nombre de cœurs utilisés (0 : tous). Avec un seul, la compilation se fait sur le fil appelant.
-pub fn compile_some(p: &discover::Program, ids: &[usize], base: usize, fils: usize) -> Result<Vec<(usize, Vec<u8>)>, String> {
-    let isa = cl::isa()?;
+/// `rapide` : code pas encore exécuté ou attendu tout de suite ; l'appelant demande la version optimisée ensuite.
+pub fn compile_some(p: &discover::Program, ids: &[usize], base: usize, fils: usize, rapide: bool) -> Result<Vec<(usize, Vec<u8>)>, String> {
     let n = ids.len();
     let cœurs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let threads = if fils == 0 { cœurs } else { fils.min(cœurs) }.min(n.max(1));
-    if threads <= 1 {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let fil = || {
         let mut ctx = cranelift_codegen::Context::new();
         let mut fctx = cranelift_frontend::FunctionBuilderContext::new();
-        return ids.iter().map(|&i| Ok((i, cl::compile(p, i, base, isa, &mut ctx, &mut fctx, true)?))).collect();
+        let mut out = Vec::new();
+        while let Some(&i) = ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            out.push((i, compile_un(p, i, base, rapide, &mut ctx, &mut fctx)?));
+        }
+        Ok(out)
+    };
+    if threads <= 1 {
+        return fil();
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
     let parts: Vec<Result<Vec<(usize, Vec<u8>)>, String>> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut ctx = cranelift_codegen::Context::new();
-                    let mut fctx = cranelift_frontend::FunctionBuilderContext::new();
-                    let mut out = Vec::new();
-                    loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if k >= n {
-                            return Ok(out);
-                        }
-                        out.push((ids[k], cl::compile(p, ids[k], base, isa, &mut ctx, &mut fctx, true)?));
-                    }
-                })
-            })
-            .collect();
+        let hs: Vec<_> = (0..threads).map(|_| s.spawn(fil)).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("fil de compilation".into()))).collect()
     });
     let mut out = Vec::with_capacity(n);
@@ -174,7 +160,7 @@ pub fn assemble(p: &discover::Program, codes: Vec<(usize, Vec<u8>)>) -> Module {
 /// Code machine de toutes les régions.
 pub fn compile(p: &discover::Program) -> Result<Module, String> {
     let ids: Vec<usize> = (0..p.regions.len()).collect();
-    Ok(assemble(p, compile_some(p, &ids, 0, 0)?))
+    Ok(assemble(p, compile_some(p, &ids, 0, 0, false)?))
 }
 
 /// Code copié depuis la cartouche (overlay) : analysé seul, pour être compilé en arrière-plan avant que

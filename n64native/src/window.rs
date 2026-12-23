@@ -12,15 +12,16 @@ use winit::window::{Window, WindowId};
 
 /// Image à afficher : une cible du rendu GPU (texture, partie visible) ou une image lue en RDRAM.
 pub enum Image {
-    /// Texture, première ligne visible, largeur et hauteur visibles (à l'échelle du rendu).
-    Gpu(wgpu::Texture, u32, u32, u32),
+    /// Texture, premier point visible, largeur et hauteur visibles (à l'échelle du rendu), image en 16:9.
+    Gpu(wgpu::Texture, [u32; 2], u32, u32, bool),
     Cpu(Vec<u8>, u32, u32),
 }
 
 pub struct Shared {
     /// Manette 1 : boutons | x << 16 | y << 24.
     pub pad: AtomicU32,
-    pub image: Mutex<Option<Image>>,
+    /// Dernière image, et la correction gamma demandée au VI par le jeu.
+    pub image: Mutex<Option<(Image, bool)>>,
     pub gpu: OnceLock<(wgpu::Device, wgpu::Queue)>,
     pub quit: AtomicBool,
     /// Prévenue par le fil du jeu à chaque nouvelle image.
@@ -57,7 +58,7 @@ pub fn init_opts() {
 pub static SHARED: Shared = Shared { pad: AtomicU32::new(0), image: Mutex::new(None), gpu: OnceLock::new(), quit: AtomicBool::new(false), fenetre: OnceLock::new() };
 
 const SHADER: &str = r#"
-struct P { uv: vec4<f32> };
+struct P { uv: vec4<f32>, gamma: vec4<f32> };
 @group(0) @binding(0) var t: texture_2d<f32>;
 @group(0) @binding(1) var s: sampler;
 @group(0) @binding(2) var<uniform> p: P;
@@ -70,14 +71,71 @@ struct O { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
     return o;
 }
 @fragment fn fs(o: O) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSampleLevel(t, s, o.uv * p.uv.xy + p.uv.zw, 0.0).rgb, 1.0);
+    let c = textureSampleLevel(t, s, o.uv * p.uv.xy + p.uv.zw, 0.0).rgb;
+    return vec4<f32>(select(c, sqrt(c), p.gamma.x > 0.0), 1.0);
 }
 "#;
 
-/// Cartes à essayer : la vraie, puis le rendu logiciel. N64_LOGICIEL=1 : directement le rendu logiciel.
-pub fn replis() -> &'static [bool] {
-    if std::env::var("N64_LOGICIEL").as_deref() == Ok("1") { &[true] } else { &[false, true] }
+/// Carte graphique ouverte, et la surface de la fenêtre s'il y en a une.
+pub struct Carte {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub surface: Option<wgpu::Surface<'static>>,
 }
+
+/// Première interface graphique qui marche : Vulkan, Direct3D 12, OpenGL, puis le rendu logiciel. Une seule est
+/// ouverte à la fois (les ouvrir toutes double le temps de démarrage), et un pilote ancien ou abîmé n'empêche pas de jouer.
+/// `econome` : la carte qui consomme le moins (lanceur). N64_RENDU=vulkan|dx12|gl impose l'interface, N64_LOGICIEL=1 le rendu logiciel.
+pub fn carte(fenetre: Option<&Arc<Window>>, econome: bool) -> Option<Carte> {
+    use wgpu::{Backends, PowerPreference};
+    let voulu = std::env::var("N64_RENDU").unwrap_or_default();
+    let logiciel = std::env::var("N64_LOGICIEL").as_deref() == Ok("1");
+    let essai = |b: Backends, logiciel: bool| -> Option<Carte> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: b, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+        let surface = match fenetre {
+            Some(f) => Some(instance.create_surface(f.clone()).ok()?),
+            None => None,
+        };
+        let power_preference = if econome { PowerPreference::LowPower } else { PowerPreference::HighPerformance };
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference, compatible_surface: surface.as_ref(), force_fallback_adapter: logiciel, ..Default::default() })).ok()?;
+        let i = adapter.get_info();
+        if !logiciel && i.device_type == wgpu::DeviceType::Cpu {
+            return None;
+        }
+        // Limites de la carte elle-même : les vieilles cartes refusent les limites par défaut de wgpu.
+        match block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_features: adapter.features() & wgpu::Features::DEPTH_CLIP_CONTROL, required_limits: adapter.limits(), ..Default::default() })) {
+            Ok((device, queue)) => {
+                eprintln!("[rendu] {} ({:?})", i.name, i.backend);
+                Some(Carte { instance, adapter, device, queue, surface })
+            }
+            Err(e) => {
+                eprintln!("[rendu] {} ({:?}) refusée : {e}", i.name, i.backend);
+                None
+            }
+        }
+    };
+    let ordre: Vec<Backends> = [("vulkan", Backends::VULKAN), ("dx12", Backends::DX12), ("gl", Backends::GL)].into_iter().filter(|(n, _)| voulu.is_empty() || voulu == *n).map(|(_, b)| b).collect();
+    let vraie = if logiciel { None } else { ordre.iter().find_map(|&b| essai(b, false)) };
+    vraie.or_else(|| [Backends::DX12, Backends::VULKAN, Backends::GL].into_iter().find_map(|b| essai(b, true)))
+}
+
+/// Message à l'écran : le programme n'a pas de console, une erreur au démarrage serait invisible.
+pub fn alerte(texte: &str) {
+    eprintln!("{texte}");
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(h: usize, texte: *const u16, titre: *const u16, genre: u32) -> i32;
+        }
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        unsafe { MessageBoxW(0, w(texte).as_ptr(), w("ultranative").as_ptr(), 0x10) };
+    }
+}
+
+pub const SANS_CARTE: &str = "Aucune carte graphique utilisable.\n\nultranative a besoin de Direct3D 12, de Vulkan ou d'OpenGL 3.3. Mets à jour le pilote de ta carte graphique, puis réessaie.";
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
@@ -108,15 +166,10 @@ struct Gpu {
 
 impl Gpu {
     fn new(window: Arc<Window>) -> Gpu {
-        let instance = wgpu::Instance::default();
-        let surface = instance.create_surface(window.clone()).expect("surface");
-        // Sans carte graphique utilisable (machine virtuelle, pilote absent) : rendu logiciel (WARP).
-        let adapter = replis()
-            .iter()
-            .find_map(|&fallback| block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: fallback, ..Default::default() })).ok())
-            .expect("aucune carte graphique utilisable");
-        // Limites de la carte elle-même : les vieilles cartes refusent les limites par défaut de wgpu.
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_features: adapter.features() & wgpu::Features::DEPTH_CLIP_CONTROL, required_limits: adapter.limits(), ..Default::default() })).expect("périphérique graphique");
+        let Some(Carte { adapter, device, queue, surface: Some(surface), .. }) = carte(Some(&window), false) else {
+            alerte(SANS_CARTE);
+            std::process::exit(6);
+        };
         let size = window.inner_size();
         let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)).expect("surface incompatible");
         // Les images du jeu sont déjà en couleurs de l'écran : pas de conversion sRGB à l'écriture.
@@ -138,9 +191,10 @@ impl Gpu {
         let smp = |f| device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: f, min_filter: f, ..Default::default() });
         let samplers = [smp(wgpu::FilterMode::Nearest), smp(wgpu::FilterMode::Linear)];
         let egui = egui::Context::default();
+        crate::pause::polices(&egui);
         let egui_win = egui_winit::State::new(egui.clone(), egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, None);
         let egui_rend = egui_wgpu::Renderer::new(&device, config.format, Default::default());
-        let params = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let params = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         Gpu { window, surface, device, queue, config, pipeline, samplers, params, cpu: None, egui, egui_win, egui_rend }
     }
 
@@ -150,21 +204,22 @@ impl Gpu {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Rectangle 4:3 (16:9 en écran large) centré dans la fenêtre.
-    fn rect(&self) -> (f32, f32, f32, f32) {
+    /// Rectangle 4:3 (16:9 pour une image large) centré dans la fenêtre.
+    fn rect(&self, large: bool) -> (f32, f32, f32, f32) {
         let (ww, wh) = (self.config.width as f32, self.config.height as f32);
-        let ar = if OPTS.large.load(Ordering::Relaxed) { 16.0 } else { 4.0 };
+        let ar = if large { 16.0 } else { 4.0 };
         let k = (ww / ar).min(wh / 3.0);
         let (w, h) = (ar * k, 3.0 * k);
         ((ww - w) / 2.0, (wh - h) / 2.0, w, h)
     }
 
-    fn draw(&mut self, pause: Option<(&mut crate::pause::Pause, crate::pause::Cmd)>) -> crate::pause::Action {
+    fn draw(&mut self, p: &mut crate::pause::Pause, cmd: crate::pause::Cmd) -> crate::pause::Action {
         let mut act = crate::pause::Action::Rien;
-        let img = SHARED.image.lock().unwrap().as_ref().map(|i| match i {
-            Image::Gpu(t, y0, w, h) => (Some(t.clone()), None, *y0, *w, *h),
-            Image::Cpu(px, w, h) => (None, Some(px.clone()), 0, *w, *h),
+        let img = SHARED.image.lock().unwrap().as_ref().map(|(i, gamma)| match i {
+            Image::Gpu(t, o, w, h, l) => (Some(t.clone()), None, *o, *w, *h, *l, *gamma),
+            Image::Cpu(px, w, h) => (None, Some(px.clone()), [0, 0], *w, *h, false, *gamma),
         });
+        let large = img.as_ref().is_some_and(|i| i.5);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -175,7 +230,7 @@ impl Gpu {
         };
         let view = frame.texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let bind = img.and_then(|(gt, px, y0, w, h)| {
+        let bind = img.and_then(|(gt, px, [x0, y0], w, h, _, gamma)| {
             let tex = match (gt, px) {
                 (Some(t), _) => t,
                 (None, Some(px)) => {
@@ -203,7 +258,7 @@ impl Gpu {
                 }
                 _ => return None,
             };
-            let uv = [w as f32 / tex.width() as f32, h as f32 / tex.height() as f32, 0.0, y0 as f32 / tex.height() as f32];
+            let uv = [w as f32 / tex.width() as f32, h as f32 / tex.height() as f32, x0 as f32 / tex.width() as f32, y0 as f32 / tex.height() as f32, gamma as u32 as f32, 0.0, 0.0, 0.0];
             self.queue.write_buffer(&self.params, 0, &uv.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
             let tv = tex.create_view(&Default::default());
             Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -222,17 +277,26 @@ impl Gpu {
                 ..Default::default()
             });
             if let Some(b) = &bind {
-                let (x, y, w, h) = self.rect();
+                let (x, y, w, h) = self.rect(large);
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, b, &[]);
                 pass.draw(0..3, 0..1);
             }
         }
-        if let Some((p, cmd)) = pause {
+        let mut finies = Default::default();
+        if p.ouvert || p.etats.anime() {
             let plein = self.window.fullscreen().is_some();
             let input = self.egui_win.take_egui_input(&self.window);
-            let out = self.egui.run_ui(input, |ui| act = p.ui(ui.ctx(), cmd, plein));
+            let (x, y, w, h) = self.rect(large);
+            let k = self.egui_win.egui_ctx().pixels_per_point();
+            let image = egui::Rect::from_min_size(egui::pos2(x, y) / k, egui::vec2(w, h) / k);
+            let out = self.egui.run_ui(input, |ui| {
+                if p.ouvert {
+                    act = p.ui(ui.ctx(), cmd, plein);
+                }
+                p.etats.animer(ui.ctx(), image);
+            });
             self.egui_win.handle_platform_output(&self.window, out.platform_output);
             let jobs = self.egui.tessellate(out.shapes, out.pixels_per_point);
             let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [self.config.width, self.config.height], pixels_per_point: out.pixels_per_point };
@@ -249,11 +313,13 @@ impl Gpu {
                 });
                 self.egui_rend.render(&mut pass.forget_lifetime(), &jobs, &sd);
             }
-            for id in &out.textures_delta.free {
-                self.egui_rend.free_texture(id);
-            }
+            finies = out.textures_delta.free.clone();
         }
         self.queue.submit([enc.finish()]);
+        // Après l'envoi : cette image se sert peut-être encore d'une texture lâchée pendant qu'elle était préparée.
+        for id in &finies {
+            self.egui_rend.free_texture(id);
+        }
         self.queue.present(frame);
         act
     }
@@ -455,6 +521,7 @@ impl ApplicationHandler for App {
                         self.arrows = [false; 4];
                     }
                     _ if self.pause.ouvert => {}
+                    KeyCode::F5 | KeyCode::F7 if down && !event.repeat => crate::etat::demander(self.pause.etats.place, k == KeyCode::F7),
                     KeyCode::F11 if down => {
                         if let Some(g) = &self.gpu {
                             let plein = g.window.fullscreen().is_some();
@@ -484,8 +551,7 @@ impl ApplicationHandler for App {
                 }
                 if let Some(g) = &mut self.gpu {
                     let cmd = std::mem::take(&mut self.cmd);
-                    let p = if self.pause.ouvert { Some((&mut self.pause, cmd)) } else { None };
-                    match g.draw(p) {
+                    match g.draw(&mut self.pause, cmd) {
                         crate::pause::Action::Rien => {}
                         crate::pause::Action::Reprendre => self.pause.ouvrir(false),
                         crate::pause::Action::Quitter => quit(el),
@@ -500,7 +566,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         // Une image du jeu demande elle-même son affichage ; le menu pause, lui, est redessiné en continu.
         // Entre deux, la manette est relue toutes les 4 ms et la machine se repose.
-        if self.pause.ouvert || self.menu_auto.is_some() {
+        if self.pause.ouvert || self.menu_auto.is_some() || self.pause.etats.anime() {
             el.set_control_flow(ControlFlow::Poll);
             if let Some(g) = &self.gpu {
                 g.window.request_redraw();

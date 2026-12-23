@@ -30,6 +30,10 @@ fn idct(src: &[i16; 64]) -> [i16; 64] {
 pub fn task(h: &mut Host) {
     let data = h.mem.spmem[0xFF0 >> 2] & 0x7F_FFFF;
     let r32 = |h: &Host, a: u32| h.mem.r32(a & 0x7F_FFFC);
+    let ucode_data = h.mem.spmem[0xFD8 >> 2];
+    if r32(h, ucode_data + 0x20) == 0x0010_000C {
+        return task_yuv(h, data, ucode_data + 0x20);
+    }
     let mut addr = r32(h, data) & 0x7F_FFFF;
     let count = r32(h, data + 4);
     let mode = r32(h, data + 8);
@@ -93,5 +97,49 @@ pub fn task(h: &mut Host) {
             }
         }
         addr += 2 * (sbc * 64) as u32;
+    }
+}
+
+/// Autre microcode JPEG (Bottom of the 9th, Ogre Battle 64) : valeurs continues codées par différence, table de
+/// quantification du microcode (`table`, rangée par colonnes) réglée par une échelle, sortie en YUV sur place.
+/// D'après jpeg_decode_OB de mupen64plus-rsp-hle (GPL v2 ou ultérieure).
+fn task_yuv(h: &mut Host, mut addr: u32, table: u32) {
+    let count = h.mem.spmem[0xFF4 >> 2];
+    let echelle = h.mem.spmem[0xFFC >> 2] as i32;
+    let q: [i32; 64] = std::array::from_fn(|i| {
+        let v = h.mem.r16(table + 2 * i as u32) as i32;
+        match echelle {
+            0 => 1,
+            1.. => v.saturating_mul(echelle).min(0x7FFF),
+            _ => v >> (-echelle).min(31),
+        }
+    });
+    if h.cfg.log {
+        eprintln!("[jpeg] {count} macroblocs en {addr:08x}, échelle {echelle}, image {}", h.frame);
+    }
+    let mut dc = [0i16; 3];
+    for _ in 0..count.min(0x4000) {
+        let mut mb = [0i16; 6 * 64];
+        for sb in 0..6u32 {
+            let lu = |i: usize| h.mem.r16(addr + (sb * 64 + i as u32) * 2) as i16;
+            let k = sb.saturating_sub(3) as usize;
+            dc[k] = dc[k].wrapping_add(lu(0));
+            let z = std::array::from_fn(|i| {
+                let t = i % 8 * 8 + i / 8;
+                let v = if t == 0 { dc[k] } else { lu(ZIGZAG[t]) };
+                (v as i32 * q[t]).clamp(-0x8000, 0x7FFF) as i16
+            });
+            mb[sb as usize * 64..][..64].copy_from_slice(&idct(&z));
+        }
+        // 16 lignes de 16 pixels : U Y V Y, une ligne de couleur pour deux lignes de luminance.
+        for l in 0..16 {
+            for m in 0..8 {
+                let y = if l < 8 { 0 } else { 128 } + if m < 4 { 0 } else { 64 } + l % 8 * 8 + m % 4 * 2;
+                let u = 256 + l / 2 * 8 + m;
+                let px = [mb[u], mb[y], mb[u + 64], mb[y + 1]].map(|v| v.clamp(0, 255) as u8);
+                h.mem.w32(addr + (l * 32 + m * 4) as u32, u32::from_be_bytes(px));
+            }
+        }
+        addr += 6 * 64 * 2;
     }
 }

@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 n64rt = { path = "../n64rt" }
-cranelift-codegen = "0.139"
+# Sans la description de pile pour le débogueur ni les chronomètres internes.
+cranelift-codegen = { version = "0.139", default-features = false, features = ["std", "host-arch"] }
 cranelift-frontend = "0.139"
 cranelift-native = "0.139"

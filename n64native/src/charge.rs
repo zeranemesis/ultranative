@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+/// Programme, régions, génération, et mode rapide (code que le jeu n'a encore jamais exécuté).
+type Travail = (Program, Vec<usize>, u64, bool);
+
 /// Places réservées dans les tables d'appel (bien au-delà des ~7 000 régions des plus gros jeux).
 const CAP: usize = 1 << 18;
 
@@ -28,12 +31,16 @@ pub struct Jeu {
     /// Régions en service, par numéro, et pour chaque adresse les régions qui y entrent (tenues à jour
     /// région par région : une mise en service ne coûte que ce qu'elle ajoute).
     pub regions: Vec<Option<Region>>,
-    pub labels: std::collections::HashMap<u32, Vec<u32>>,
+    pub labels: n64rt::Table<u32, Vec<u32>>,
+    /// Dernières adresses cherchées et leur première région (`labels`), une case par adresse : évite la table.
+    pub proches: Box<[(u32, u32); 1024]>,
     pages: Option<Pages>,
     dir: PathBuf,
     rx: Receiver<Pret>,
     /// Compilations à faire en arrière-plan, prises par des fils permanents.
-    travaux: Sender<(Program, Vec<usize>, u64)>,
+    travaux: Sender<Travail>,
+    /// Régions compilées en mode rapide et pas encore exécutées : optimisées dès leur premier passage.
+    rapides: Vec<usize>,
     /// Régions du programme principal en compilation en arrière-plan → génération attendue.
     attente: std::collections::HashMap<usize, u64>,
     generation: u64,
@@ -42,7 +49,7 @@ pub struct Jeu {
 }
 
 /// Cœurs pour la compilation en arrière-plan : un quart, pour laisser le jeu, le son et le pilote graphique
-/// tourner sans attente.
+/// tourner sans attente. Le code attendu tout de suite prend les mêmes : le jeu, lui, est arrêté.
 fn arriere_plan() -> usize {
     (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 4).max(1)
 }
@@ -62,6 +69,7 @@ impl Jeu {
             eprintln!("[installer] exécutable en {:.1} ms ({} Ko)", tm.elapsed().as_secs_f32() * 1e3, m.code.len() >> 10);
         }
         let code = map.as_ptr();
+        self.proches.fill((u32::MAX, 0));
         for (i, x) in m.regions {
             let i = i + base;
             if i >= CAP {
@@ -109,7 +117,7 @@ impl Jeu {
         ids.extend((0..self.prog.regions.len()).filter(|&i| self.prog.regions[i].labels.contains(&pc)));
         let urgent = self.a_compiler(ids);
         let t3 = t0.elapsed();
-        let m = n64recomp::assemble(&self.prog, n64recomp::compile_rapide(&self.prog, &urgent)?);
+        let m = n64recomp::assemble(&self.prog, n64recomp::compile_some(&self.prog, &urgent, 0, arriere_plan(), true)?);
         let t4 = t0.elapsed();
         if std::env::var_os("N64_PROFIL").is_some() {
             eprintln!("[détail] lecture {:.1} découverte {:.1} choix {:.1} compilation {:.1}", t1.as_secs_f32() * 1e3, (t2 - t1).as_secs_f32() * 1e3, (t3 - t2).as_secs_f32() * 1e3, (t4 - t3).as_secs_f32() * 1e3);
@@ -120,7 +128,7 @@ impl Jeu {
         let n = m.instructions;
         self.installer(m, 0)?;
         // Version optimisée en arrière-plan, mise en service dès qu'elle est prête.
-        self.envoyer(urgent.clone());
+        self.envoyer(urgent.clone(), false);
         eprintln!("[code] +{} régions ({n} instructions) en {:.1} ms", urgent.len(), t0.elapsed().as_secs_f32() * 1000.0);
         Ok(())
     }
@@ -153,14 +161,14 @@ impl Jeu {
                 urgent.push(ri);
             }
             let tc = std::time::Instant::now();
-            let m = n64recomp::assemble(&self.prog, n64recomp::compile_rapide(&self.prog, &urgent)?);
+            let m = n64recomp::assemble(&self.prog, n64recomp::compile_some(&self.prog, &urgent, 0, arriere_plan(), true)?);
             let tc = tc.elapsed();
             for &i in &urgent {
                 self.attente.remove(&i);
             }
             let n = m.instructions;
             self.installer(m, 0)?;
-            self.envoyer(urgent.clone());
+            self.envoyer(urgent.clone(), false);
             if std::env::var_os("N64_PROFIL").is_some() {
                 eprintln!("[détail] découverte {:.1} compilation {:.1}", tg.as_secs_f32() * 1e3, tc.as_secs_f32() * 1e3);
             }
@@ -182,7 +190,7 @@ impl Jeu {
     }
 
     /// Compilation en arrière-plan de régions du programme principal.
-    fn envoyer(&mut self, ids: Vec<usize>) {
+    fn envoyer(&mut self, ids: Vec<usize>, rapide: bool) {
         if ids.is_empty() {
             return;
         }
@@ -191,7 +199,7 @@ impl Jeu {
             self.attente.insert(i, self.generation);
         }
         let p = self.prog.instantane_pour(&ids);
-        let _ = self.travaux.send((p, ids, self.generation));
+        let _ = self.travaux.send((p, ids, self.generation, rapide));
     }
 
     /// Une tranche de découverte (au plus `budget`), compilée en arrière-plan. Une fois la file vide, les pages
@@ -204,7 +212,7 @@ impl Jeu {
         let ids = self.prog.travailler(budget);
         let t1 = t0.elapsed();
         let n = ids.len();
-        self.envoyer(ids);
+        self.envoyer(ids, false);
         if std::env::var_os("N64_PROFIL").is_some() && t0.elapsed() > budget + std::time::Duration::from_millis(2) {
             eprintln!("[tranche] découverte {:.1} ms, envoi {:.1} ms ({n} régions)", t1.as_secs_f32() * 1e3, (t0.elapsed() - t1).as_secs_f32() * 1e3);
         }
@@ -250,7 +258,22 @@ impl Jeu {
         eu
     }
 
+    /// Régions rapides exécutées depuis la dernière image : leur version optimisée est demandée.
+    fn promouvoir(&mut self) {
+        let vals = self.vals;
+        let mut servies = Vec::new();
+        self.rapides.retain(|&i| {
+            let sert = vals[i].load(std::sync::atomic::Ordering::Relaxed) != 0;
+            if sert {
+                servies.push(i);
+            }
+            !sert
+        });
+        self.envoyer(servies, false);
+    }
+
     fn recevoir_(&mut self) -> bool {
+        self.promouvoir();
         // Tout ce qui est prêt est réuni en un seul module : une seule mise en mémoire exécutable (appel
         // système parfois lent) par image.
         let mut tout = n64recomp::Module { code: Vec::new(), regions: Vec::new(), instructions: 0 };
@@ -294,35 +317,37 @@ fn lire_utiles(dir: &Path) -> std::collections::BTreeSet<u64> {
     v.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect()
 }
 
-pub fn charger(rom: &Path, dir: &Path) -> Result<Jeu, String> {
+pub fn charger(r: &n64recomp::rom::Rom, dir: &Path) -> Result<Jeu, String> {
     let t0 = std::time::Instant::now();
-    let r = n64recomp::rom::Rom::load(&rom.to_string_lossy())?;
-    let prog = n64recomp::analyse(&r, dir)?;
+    let prog = n64recomp::analyse(r, dir)?;
     let t_analyse = t0.elapsed();
     // Le code qui a servi aux parties précédentes d'abord ; le reste se compile derrière, pendant les logos.
     let deja = lire_utiles(dir);
     let (tot, reste): (Vec<usize>, Vec<usize>) = (0..prog.regions.len()).partition(|&i| deja.is_empty() || deja.contains(&cle(&prog.regions[i])));
-    let m = n64recomp::assemble(&prog, n64recomp::compile_some(&prog, &tot, 0, 0)?);
+    // Premier lancement (la préparation) : on ne sait pas encore ce qui sert, tout est compilé vite, puis optimisé au premier passage.
+    let premiere = deja.is_empty();
+    let m = n64recomp::assemble(&prog, n64recomp::compile_some(&prog, &tot, 0, 0, premiere)?);
     let (n, ins, taille) = (m.regions.len(), m.instructions, m.code.len());
     let fns: &'static mut [usize] = Box::leak(vec![0usize; CAP].into_boxed_slice());
     let vals: &'static [AtomicU32] = Box::leak((0..CAP).map(|_| AtomicU32::new(0)).collect());
     let (tx, rx) = channel::<Pret>();
-    let (travaux, file) = channel::<(Program, Vec<usize>, u64)>();
+    let (travaux, file) = channel::<Travail>();
     let file = std::sync::Arc::new(std::sync::Mutex::new(file));
     for _ in 0..arriere_plan() {
         let (file, tx) = (file.clone(), tx.clone());
         std::thread::spawn(move || loop {
-            let Ok((p, ids, g)) = file.lock().unwrap().recv() else { return };
-            if let Ok(c) = n64recomp::compile_some(&p, &ids, 0, 1) {
+            let Ok((p, ids, g, rapide)) = file.lock().unwrap().recv() else { return };
+            if let Ok(c) = n64recomp::compile_some(&p, &ids, 0, 1, rapide) {
                 let _ = tx.send((n64recomp::assemble(&p, c), g));
             }
         });
     }
-    let mut j = Jeu { prog, fns, vals, faux: Vec::new(), regions: Vec::new(), labels: Default::default(), pages: None, dir: dir.to_path_buf(), rx, travaux, attente: Default::default(), generation: 0, a_garder: Vec::new() };
+    let mut j = Jeu { prog, fns, vals, faux: Vec::new(), regions: Vec::new(), labels: Default::default(), proches: Box::new([(u32::MAX, 0); 1024]), pages: None, dir: dir.to_path_buf(), rx, travaux, attente: Default::default(), generation: 0, a_garder: Vec::new(), rapides: Vec::new() };
     j.installer(m, 0)?;
     for lot in reste.chunks(64) {
-        j.envoyer(lot.to_vec());
+        j.envoyer(lot.to_vec(), true);
     }
+    j.rapides = if premiere { tot } else { reste.clone() };
     eprintln!("[code] {n} régions, {ins} instructions, {:.1} Mo, compilé en {:.2} s (analyse {:.2} s, {} régions ensuite)", taille as f32 / 1048576.0, t0.elapsed().as_secs_f32(), t_analyse.as_secs_f32(), reste.len());
     Ok(j)
 }

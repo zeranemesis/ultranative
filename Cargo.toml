@@ -9,6 +9,46 @@ debug = 1
 [profile.livraison]
 inherits = "release"
 debug = 0
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
+# Rien ne rattrape une erreur interne : le programme s'arrête et le lanceur l'affiche.
+panic = "abort"
+
+[profile.livraison.package.n64menu]
+opt-level = "s"
+
+# Bibliothèques : la taille d'abord, sauf celles qui travaillent à chaque image ou compilent les jeux
+# (Cranelift réduit aussi : 1,2 Mo de moins, mais 28 % de temps de compilation en plus).
+[profile.livraison.package."*"]
+opt-level = "s"
+[profile.livraison.package.hashbrown]
+opt-level = 3
+[profile.livraison.package.smallvec]
+opt-level = 3
+[profile.livraison.package.parking_lot]
+opt-level = 3
+[profile.livraison.package.parking_lot_core]
+opt-level = 3
+[profile.livraison.package.corosensei]
+opt-level = 3
+[profile.livraison.package.foldhash]
+opt-level = 3
+[profile.livraison.package.rustc-hash]
+opt-level = 3
+[profile.livraison.package.cranelift-codegen]
+opt-level = 3
+[profile.livraison.package.cranelift-frontend]
+opt-level = 3
+[profile.livraison.package.cranelift-entity]
+opt-level = 3
+[profile.livraison.package.cranelift-bforest]
+opt-level = 3
+[profile.livraison.package.cranelift-control]
+opt-level = 3
+[profile.livraison.package.cranelift-assembler-x64]
+opt-level = 3
+[profile.livraison.package.regalloc2]
+opt-level = 3
+[profile.livraison.package.bumpalo]
+opt-level = 3

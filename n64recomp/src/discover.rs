@@ -218,7 +218,7 @@ impl Program {
             let img = &self.images[im];
             if let Some(&ri) = rs.iter().find(|&&ri| {
                 let r = &self.regions[ri];
-                r.image == im || hash_spans(img, &r.spans()) == Some(r.hash)
+                (a >> 30 == 2 || r.first() >> 12 == a >> 12) && (r.image == im || hash_spans(img, &r.spans()) == Some(r.hash))
             }) {
                 self.seedmap.insert((a, im), ri);
                 if self.regions[ri].labels.contains(&a) {
@@ -227,6 +227,7 @@ impl Program {
                 let r = std::sync::Arc::make_mut(&mut self.regions[ri]);
                 r.entries.insert(a);
                 r.labels.insert(a);
+                suites(img, &r.insns, &mut r.labels);
                 return (Some(ri), Vec::new());
             }
         }
@@ -252,10 +253,20 @@ impl Program {
         let mut calls = Vec::new();
         let mut work = vec![seed];
         let bound = starts.range(seed + 1..).next().copied().unwrap_or(u32::MAX);
+        // Code vu par le TLB : une région ne dépasse pas sa page. Chaque passage à une autre page revient donc à l'aiguillage,
+        // qui lève le défaut de page au moment où la console le lèverait, quelles que soient les régions déjà découvertes.
+        let tlb = seed >> 30 != 2;
+        let bound = if tlb { bound.min((seed | 0xFFF) + 1) } else { bound };
         let inside = |t: u32| t >= seed && t < bound && img.word(t).is_some();
         while let Some(mut a) = work.pop() {
             loop {
-                if insns.contains(&a) || insns.len() > MAX_INSNS || !(seed..bound).contains(&a) {
+                if insns.contains(&a) || insns.len() > MAX_INSNS {
+                    break;
+                }
+                if !(seed..bound).contains(&a) {
+                    if tlb {
+                        calls.push(a);
+                    }
                     break;
                 }
                 // Hors de l'image : la région s'arrête et rend la main à l'aiguillage (ce n'est pas une
@@ -263,16 +274,23 @@ impl Program {
                 let Some(w) = img.word(a) else {
                     break;
                 };
-                // Mémoire vide (suite de nop) : ce n'est plus du code.
-                if w == 0 && (1..8).all(|k| img.word(a + 4 * k) == Some(0)) {
+                // Mémoire vide (suite de nop) : ce n'est plus du code. Boss Game Studios met 8 nop autour de ses divisions.
+                if w == 0 && (1..16).all(|k| img.word(a + 4 * k) == Some(0)) {
                     bad.insert(a);
                     break;
                 }
                 let i = I(w);
                 let f = flow(a, i);
+                let saut = !matches!(f, Flow::Next | Flow::Invalid | Flow::Eret);
+                // Saut au dernier mot de la page, sa case de délai dans la suivante : une région à lui seul.
+                if tlb && saut && a != seed && a & 0xFFF == 0xFFC {
+                    labels.remove(&a);
+                    calls.push(a);
+                    break;
+                }
                 // Branchement dont la case de délai est hors de l'image (bord d'une copie de code) : il n'est pas
                 // traduit ici, l'aiguillage le trouvera dans une image plus complète.
-                if !matches!(f, Flow::Next | Flow::Invalid | Flow::Eret) && img.word(a + 4).is_none() {
+                if saut && img.word(a + 4).is_none() {
                     if a != seed {
                         labels.remove(&a);
                     }
@@ -285,7 +303,11 @@ impl Program {
                         true
                     }
                     _ => {
-                        bad.insert(a);
+                        // Case de délai qui n'est pas une instruction simple : ce n'est pas du code entier (overlay à
+                        // moitié recouvert). La région s'arrête avant le saut, et les deux mots sont contrôlés : le vrai
+                        // code au même endroit ne lui ressemble plus.
+                        insns.remove(&a);
+                        bad.extend([a, a + 4]);
                         false
                     }
                 };
@@ -305,6 +327,8 @@ impl Program {
                         } else if inside(target) {
                             labels.insert(target);
                             work.push(target);
+                        } else if tlb {
+                            calls.push(target);
                         }
                         if always && !link {
                             break;
@@ -312,9 +336,13 @@ impl Program {
                         a += 8;
                     }
                     Flow::Jump(t) => {
-                        if delay(&mut insns, &mut bad) && inside(t) {
-                            labels.insert(t);
-                            work.push(t);
+                        if delay(&mut insns, &mut bad) {
+                            if inside(t) {
+                                labels.insert(t);
+                                work.push(t);
+                            } else if tlb {
+                                calls.push(t);
+                            }
                         }
                         break;
                     }
@@ -351,10 +379,12 @@ impl Program {
                             // dans les autres images où le même saut est présent ; on garde la plus longue lecture.
                             let jw = img.word(a);
                             let ts = self.images.iter().filter(|o| o.word(a) == jw).map(|o| jump_table(o, a, r)).max_by_key(|v| v.len()).unwrap_or_default();
-                            for t in ts {
-                                if inside(t) && t.abs_diff(a) < 0x1_0000 {
+                            for t in ts.into_iter().filter(|t| t.abs_diff(a) < 0x1_0000) {
+                                if inside(t) {
                                     labels.insert(t);
                                     work.push(t);
+                                } else if tlb {
+                                    calls.push(t);
                                 }
                             }
                         }
@@ -364,21 +394,30 @@ impl Program {
                 }
             }
         }
+        // Page retirée pendant un appel : le retour repasse par l'aiguillage, à cette adresse.
+        if tlb {
+            labels.extend(insns.iter().filter(|&&x| matches!(img.word(x).map(|w| flow(x, I(w))), Some(Flow::Call(_) | Flow::CallReg | Flow::Branch { link: true, .. }))).map(|x| x + 8));
+        }
         // Une étiquette sur une case de délai seule n'a pas de sens si l'instruction n'existe pas.
         labels.retain(|l| insns.contains(l));
-        // Étiquette sur une case de délai : la suite du branchement doit aussi être une étiquette.
-        let extra: Vec<u32> = labels
-            .iter()
-            .filter(|&&l| img.word(l.wrapping_sub(4)).is_some_and(|w| insns.contains(&l.wrapping_sub(4)) && flow(l - 4, I(w)) != Flow::Next))
-            .map(|&l| l + 4)
-            .filter(|n| insns.contains(n))
-            .collect();
-        labels.extend(extra);
+        suites(img, &insns, &mut labels);
         let checked = bad.iter().copied().filter(|&b| img.word(b).is_some()).collect();
         let mut r = Region { image: im, entries: BTreeSet::from([seed]), labels, insns, bad, checked, hash: 0 };
         r.hash = hash_spans(img, &r.spans()).unwrap_or(0);
         (r, calls)
     }
+}
+
+/// Étiquette sur une case de délai : la suite du branchement doit aussi être une étiquette, sinon le branchement non pris
+/// continuerait dans l'étiquette et la case de délai serait exécutée deux fois (NFL Quarterback Club 2000).
+fn suites(img: &Image, insns: &BTreeSet<u32>, labels: &mut BTreeSet<u32>) {
+    let extra: Vec<u32> = labels
+        .iter()
+        .filter(|&&l| img.word(l.wrapping_sub(4)).is_some_and(|w| insns.contains(&l.wrapping_sub(4)) && flow(l - 4, I(w)) != Flow::Next))
+        .map(|&l| l + 4)
+        .filter(|n| insns.contains(n))
+        .collect();
+    labels.extend(extra);
 }
 
 /// `lui b, hi ; addu b, b, idx ; lw r, lo(b) ; jr r` (dans un ordre quelconque, à quelques instructions près).
@@ -528,4 +567,36 @@ pub fn leaves(img: &Image) -> Vec<u32> {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod tests_etiquettes {
+    use super::*;
+    /// Une graine posée après coup sur une case de délai doit aussi étiqueter la suite du branchement.
+    #[test]
+    fn graine_sur_une_case_de_delai() {
+        // bnez v0,-1 ; addiu s0,s0,4 ; jr ra ; nop
+        let code: Vec<u8> = [0x1440_FFFFu32, 0x2610_0004, 0x03E0_0008, 0].iter().flat_map(|w| w.to_be_bytes()).collect();
+        let a = 0x8000_1000;
+        let mut p = Program::new(vec![Image::new("t".into(), vec![(a, code)])], &[(a, 0)]);
+        p.add_seeds(&[(a, 0)]);
+        assert!(!p.regions[0].labels.contains(&(a + 8)));
+        p.add_seeds(&[(a + 4, 0)]);
+        assert!(p.regions[0].labels.contains(&(a + 4)) && p.regions[0].labels.contains(&(a + 8)));
+    }
+
+    /// Un saut dont la case de délai a été recouverte par des données ne doit pas valoir pour le vrai code.
+    #[test]
+    fn case_de_delai_recouverte() {
+        let code = |delai: u32| {
+            let v = [0x27BD_FFE8u32, 0x0C00_4000, delai, 0x03E0_0008, 0x27BD_0018];
+            Image::new("x".into(), vec![(0x8001_0000, v.iter().flat_map(|w| w.to_be_bytes()).collect())])
+        };
+        let (abime, bon) = (code(0x1000_0004), code(0xE4CA_0018));
+        let p = Program::new(vec![abime], &[(0x8001_0000, 0)]);
+        let (r, _) = p.traverse(0x8001_0000, 0);
+        assert_eq!(r.insns.iter().copied().collect::<Vec<_>>(), [0x8001_0000]);
+        assert_eq!(r.spans(), [(0x8001_0000, 12)]);
+        assert_ne!(hash_spans(&bon, &r.spans()), Some(r.hash));
+    }
 }

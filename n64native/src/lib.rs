@@ -6,14 +6,22 @@
 pub mod audio;
 pub mod charge;
 pub mod cop0;
+pub mod correctif;
+pub mod etat;
+pub mod etat_ui;
 pub mod gfx;
 pub mod io;
 pub mod jpeg;
+pub mod re2;
+pub mod large;
 pub mod plantage;
 pub mod mem;
+pub mod mods;
+pub mod pack;
 pub mod pause;
 pub mod pif;
 pub mod render;
+pub mod retouches;
 pub mod rsp;
 pub mod save;
 pub mod sortie;
@@ -45,18 +53,27 @@ pub struct Config {
     pub frames: u64,
     pub headless: bool,
     pub log: bool,
+    /// Dossier des mods du jeu (mods.rs), et correctifs choisis par le lanceur ; sans eux, ceux qui sont actifs.
+    pub mods: Option<PathBuf>,
+    pub correctifs: Option<String>,
 }
 
 pub struct Host {
     pub cfg: Config,
+    /// Codes GameShark actifs, appliqués à chaque image.
+    pub codes: Vec<mods::Code>,
     pub mem: mem::Mem,
     /// Adresses manquantes déjà traitées par une recompilation.
     recompiled: std::collections::HashSet<(u32, u64)>,
+    /// Dernière adresse passée par `unhandled`, à quelle image, et combien de fois de suite.
+    impasse: (u32, u32, u32),
     /// Programme découvert et tables de code (complétés en cours de partie).
     pub jeu: Option<charge::Jeu>,
     pub cpu: Box<Cpu>,
     fibers: Vec<Box<Fiber>>,
     cur: usize,
+    /// État instantané repris (etat.rs) : adresse d'où le jeu repart, sur un fil neuf.
+    pub reprise: Option<u32>,
     /// Toute la cache I est à invalider (osInvalICache par index) : appliqué au prochain aiguillage.
     pub inval_all: bool,
 
@@ -151,9 +168,38 @@ static SLOW: Slow = Slow {
     exception: cop0::exception,
     cache: cop0::cache,
     unhandled,
+    relire,
+    defaut: cop0::defaut,
 };
 
 // ---------------------------------------------------------------- aiguillage
+
+fn posee(c: &Cpu, r: &Region) -> bool {
+    r.spans.iter().all(|&(s, l)| s >> 30 == 2 || (s >> 12..=(s + l - 4) >> 12).all(|p| n64rt::directe(c, p << 12)))
+}
+
+/// Le jeu a vidé du cache d'instructions : les appels en cours dont la région n'a plus le même contenu reprendront
+/// dans le nouveau code, comme sur la console, au lieu de finir dans l'ancien.
+/// shortcut: les cadres posés par l'hôte (interruptions) ne sont pas revus, à faire si un jeu modifie une fonction interrompue.
+extern "C" fn relire(c: &mut Cpu) {
+    let h = h();
+    if h.inval_all {
+        h.inval_all = false;
+        h.mem.touch_all();
+    }
+    h.fibers[h.cur].ssn = c.ssn;
+    let j = h.jeu.as_mut().unwrap();
+    for f in &mut h.fibers {
+        let n = f.ssn;
+        for cadre in &mut f.ss[..n] {
+            let k = cadre.region as usize;
+            let Some(Some(r)) = j.regions.get(k) else { continue };
+            if cadre.ret != n64rt::PERIME && !valid(c, r, &mut j.faux[k]) && posee(c, r) {
+                cadre.ret = n64rt::PERIME;
+            }
+        }
+    }
+}
 
 fn valid(c: &mut Cpu, r: &Region, faux: &mut u32) -> bool {
     let g = r.banks.iter().fold(0u32, |s, &b| s.wrapping_add(n64rt::gen(c, b)));
@@ -165,7 +211,7 @@ fn valid(c: &mut Cpu, r: &Region, faux: &mut u32) -> bool {
     }
     let mut hsh = n64rt::HASH0;
     // Une page du TLB pas posée (GoldenEye charge son code à la demande) : inutile de lire le reste.
-    let posee = r.spans.iter().all(|&(s, l)| s >> 30 == 2 || (s >> 12..=(s + l - 4) >> 12).all(|p| n64rt::directe(c, p << 12)));
+    let posee = posee(c, r);
     if posee {
         for &(s, l) in r.spans {
             hsh = n64rt::hash_words((s..s + l).step_by(4).map(|a| n64rt::lw(c, a)), hsh);
@@ -173,6 +219,10 @@ fn valid(c: &mut Cpu, r: &Region, faux: &mut u32) -> bool {
     }
     if posee && hsh == r.hash {
         r.valid.store(g, std::sync::atomic::Ordering::Relaxed);
+        let h = h();
+        for &(s, l) in r.spans {
+            h.mem.proteger(s, l, h.frame as u64);
+        }
         true
     } else {
         *faux = g;
@@ -195,13 +245,24 @@ pub extern "C" fn dispatch(c: &mut Cpu, pc: u32) -> u32 {
 /// Région en service qui entre en `pc` et correspond à la mémoire (`relire` : sans croire les refus déjà notés).
 fn trouver(h: &mut Host, c: &mut Cpu, pc: u32, relire: bool) -> Option<n64rt::RegionFn> {
     let j = h.jeu.as_mut().unwrap();
-    for &ri in j.labels.get(&pc)? {
+    let case = &mut j.proches[(pc >> 2) as usize & 1023];
+    if case.0 == pc && !relire {
+        let k = case.1 as usize;
+        if let Some(r) = j.regions[k].as_ref().filter(|r| valid(c, r, &mut j.faux[k])) {
+            return Some(r.f);
+        }
+    }
+    let regions = j.labels.get(&pc)?;
+    for &ri in regions {
         let Some(r) = &j.regions[ri as usize] else { continue };
         let faux = &mut j.faux[ri as usize];
         if relire {
             *faux = 0;
         }
         if valid(c, r, faux) {
+            if ri == regions[0] {
+                *case = (pc, ri);
+            }
             return Some(r.f);
         }
     }
@@ -300,6 +361,7 @@ fn missing(c: &mut Cpu, pc: u32) -> u32 {
             let taille = (h.mem.rdram.len() * 4) as u32;
             if p >= taille {
                 eprintln!("MANQUANT {pc:08x} : saut hors de la mémoire (ra {:08x})", c.r[31] as u32);
+                video::vidage(h);
                 std::process::exit(3);
             }
             let lo = p.saturating_sub(FEN) & !0xFFF;
@@ -327,6 +389,8 @@ fn missing(c: &mut Cpu, pc: u32) -> u32 {
     // (La même adresse avec un autre contenu est normale : un autre overlay chargé au même endroit.)
     if !h.recompiled.insert((pc, hash)) {
         eprintln!("MANQUANT {pc:08x} : toujours sans code après recompilation");
+        eprintln!("  r {:08x?}", c.r.iter().map(|&r| r as u32).collect::<Vec<_>>());
+        video::vidage(h);
         if h.cfg.log {
             eprintln!("  phys {:x?} mots {:08x?}", cop0::tlb_translate(h, c, pc), (0..8).map(|k| n64rt::lw(c, pc.wrapping_sub(16).wrapping_add(4 * k))).collect::<Vec<_>>());
             for (i, e) in h.cop0.tlb.iter().enumerate() { eprintln!("  tlb {i} {:x} {:x} {:x} {:x}", e.mask, e.hi, e.lo0, e.lo1); }
@@ -365,9 +429,10 @@ fn install(h: &mut Host, c: &mut Cpu) {
 extern "C" fn unhandled(c: &mut Cpu, pc: u32) -> u32 {
     let w = n64rt::lw(c, pc);
     // Suite d'une région arrêtée là (code recopié par le jeu, autre contenu qu'à la découverte) : on passe
-    // par la recherche normale, qui recompile au besoin. Deux fois de suite la même adresse : vraie impasse.
-    static DERNIER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    if DERNIER.swap(pc, std::sync::atomic::Ordering::Relaxed) != pc {
+    // par la recherche normale, qui recompile au besoin. La même adresse sans fin dans une image : vraie impasse.
+    let h = h();
+    h.impasse = if (h.impasse.0, h.impasse.1) == (pc, h.frame as u32) { (pc, h.impasse.1, h.impasse.2 + 1) } else { (pc, h.frame as u32, 0) };
+    if h.impasse.2 < 1000 {
         return dispatch(c, pc);
     }
     eprintln!("INSTRUCTION NON TRADUITE {pc:08x} : {w:08x} (ra {:08x})", c.r[31] as u32);
@@ -381,7 +446,8 @@ extern "C" fn unhandled(c: &mut Cpu, pc: u32) -> u32 {
 const SS: usize = 8192;
 const PILE_RESTE: usize = 2 << 20;
 
-fn new_fiber(h: &mut Host, pc: u32) -> usize {
+/// `evenement` : les interruptions dues sont servies d'abord (reprise d'un état instantané, pris juste avant elles).
+fn new_fiber(h: &mut Host, pc: u32, evenement: bool) -> usize {
     let idx = h.fibers.len();
     let stack = DefaultStack::new(8 << 20).expect("pile de fil");
     let pile_min = corosensei::stack::Stack::limit(&stack).get() + PILE_RESTE;
@@ -390,9 +456,10 @@ fn new_fiber(h: &mut Host, pc: u32) -> usize {
         h.fibers[idx].yielder = y;
         let c: *mut Cpu = &mut *h.cpu;
         let c = unsafe { &mut *c };
-        let mut pc = pc;
+        let mut pc = if evenement { cop0::event(c, pc) } else { pc };
         loop {
             pc = dispatch(c, pc);
+            n64rt::revoir(c);
             if c.unwind != 0 {
                 panic!("déroulement vers un cadre absent ({pc:08x})");
             }
@@ -412,12 +479,18 @@ fn switch_to(h: &mut Host, to: usize) {
     unsafe { (*y).suspend(to) };
 }
 
+/// L'état d'une autre partie vient d'être repris : le fil courant s'arrête là pour toujours.
+pub fn recommencer(h: &mut Host) {
+    switch_to(h, usize::MAX);
+}
+
 fn find(ss: &[Frame], n: usize, ret: u32, sp: u32) -> Option<usize> {
     (0..n).rev().find(|&i| ss[i].ret == ret && ss[i].sp == sp)
 }
 
 /// `eret` : reprend le fil dont un cadre attend (adresse, pile) ; sinon c'est un fil qui démarre.
 pub extern "C" fn eret(c: &mut Cpu) -> u32 {
+    n64rt::revoir(c);
     let h = h();
     let target = cop0::eret_target(h);
     c.ll = false;
@@ -440,7 +513,7 @@ pub extern "C" fn eret(c: &mut Cpu) -> u32 {
             if h.cfg.log {
                 eprintln!("[fil] nouveau fil à {target:08x} sp {sp:08x} ({} fils)", h.fibers.len() + 1);
             }
-            new_fiber(h, target)
+            new_fiber(h, target, false)
         }
     };
     switch_to(h, to);
@@ -460,6 +533,14 @@ fn run_fibers() -> ! {
         h.cpu.pile_min = f.pile_min;
         h.cpu.unwind = f.unwind;
         match f.co.as_mut().unwrap().resume(()) {
+            CoroutineResult::Yield(usize::MAX) => {
+                // Tous les fils sont abandonnés où ils sont : leurs piles ne tiennent rien d'autre que du code du jeu.
+                h.fibers.iter_mut().filter_map(|f| f.co.as_mut()).for_each(|co| unsafe { co.force_reset() });
+                h.fibers.clear();
+                h.cpu.unwind = 0;
+                let pc = h.reprise.take().unwrap();
+                h.cur = new_fiber(h, pc, true);
+            }
             CoroutineResult::Yield(next) => crate::h().cur = next,
             CoroutineResult::Return(()) => panic!("fil terminé"),
         }
@@ -468,41 +549,10 @@ fn run_fibers() -> ! {
 
 // ---------------------------------------------------------------- démarrage
 
-fn crc32(d: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &b in d {
-        c ^= b as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
-        }
-    }
-    !c
-}
-
-pub fn normalize(mut d: Vec<u8>) -> Result<Vec<u8>, String> {
-    if d.len() < 0x101000 {
-        d.resize(0x101000, 0);
-    }
-    match &d[..4] {
-        [0x80, 0x37, 0x12, 0x40] => {}
-        [0x37, 0x80, 0x40, 0x12] => d.chunks_exact_mut(2).for_each(|c| c.swap(0, 1)),
-        [0x40, 0x12, 0x37, 0x80] => d.chunks_exact_mut(4).for_each(|c| c.reverse()),
-        m => return Err(format!("en-tête inconnu {m:02x?}")),
-    }
-    Ok(d)
-}
-
-/// Lance un jeu : ne rend pas la main.
-pub fn run(cfg: Config, jeu: charge::Jeu) -> ! {
-    let rom = match std::fs::read(&cfg.rom).map_err(|e| e.to_string()).and_then(normalize) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("ROM {} : {e}", cfg.rom.display());
-            std::process::exit(2);
-        }
-    };
+/// Lance un jeu (ROM remise en gros-boutiste, mods de son dossier) : ne rend pas la main.
+pub fn run(cfg: Config, rom: Vec<u8>, mods: Vec<mods::Mod>, jeu: charge::Jeu) -> ! {
     let pal = matches!(rom[0x3E], b'D' | b'F' | b'I' | b'P' | b'S' | b'U' | b'X' | b'Y' | b'H' | b'W');
-    let ipl = crc32(&rom[0x40..0x1000]);
+    let ipl = n64recomp::rom::crc32(&rom[0x40..0x1000]);
     let (cic, seed) = match ipl {
         0x6170_A4A1 => (6101, 0x3F),
         0x0B05_0EE0 => (6103, 0x78),
@@ -535,16 +585,25 @@ pub fn run(cfg: Config, jeu: charge::Jeu) -> ! {
         fns: jeu.fns(),
         vals: jeu.vals.as_ptr(),
         help: n64rt::aides().as_ptr(),
+        avance: 0,
     });
     let save = save::Save::new(&cfg, &rom);
+    let no_gpu = std::env::var("N64_SANS_GPU").is_ok();
+    // La préparation parcourt le jeu tel quel : ni codes ni textures.
+    let actifs = |g| mods.iter().filter(move |m| m.actif && m.genre == g);
+    let codes = if std::env::var_os("N64_EXPLORATION").is_some() { Vec::new() } else { actifs(mods::Genre::Code).map(|m| m.code.clone()).collect() };
+    let packs: Vec<PathBuf> = actifs(mods::Genre::Textures).map(|m| m.chemin.clone()).collect();
     let host = Box::new(Host {
         cfg,
+        codes,
         mem,
         recompiled: Default::default(),
+        impasse: (1, 0, 0),
         jeu: Some(jeu),
         cpu,
         fibers: Vec::new(),
         cur: 0,
+        reprise: None,
         inval_all: false,
         base: 0,
         budget: 0,
@@ -567,12 +626,15 @@ pub fn run(cfg: Config, jeu: charge::Jeu) -> ! {
         debut: cycles(),
         gfx: Default::default(),
         renderer: None,
-        no_gpu: std::env::var("N64_SANS_GPU").is_ok(),
+        no_gpu,
         audio: Default::default(),
         live: None,
     });
     unsafe { HOST = Box::into_raw(host) };
     let h = h();
+    if !no_gpu {
+        h.gfx.suivi = pack::Suivi::ouvrir(&rom, &packs);
+    }
     eprintln!("CIC {cic} (IPL3 {ipl:08x}), {}, {} régions", if pal { "PAL" } else { "NTSC" }, h.jeu.as_ref().unwrap().regions.iter().flatten().count());
     boot(h, &rom, seed);
     io::schedule_first(h);
@@ -590,11 +652,22 @@ fn boot(h: &mut Host, rom: &[u8], seed: u32) {
     for k in 0..0x1000 / 4 {
         h.mem.spmem[k] = u32::from_be_bytes(rom[k * 4..k * 4 + 4].try_into().unwrap());
     }
+    // CIC 6101, 6102, 6103 et 7102 : la fin de l'IPL3 est recopiée en RDRAM 0 et exécutée de là ; ses limites sont dans
+    // deux `addiu` (t0 début, t3 fin). Excitebike 64 en relit un mot (0xA0000284) et, s'il manque, écrase son propre code.
+    let mot = |o: usize| u32::from_be_bytes(rom[o..o + 4].try_into().unwrap());
+    if let Some(p) = [0x46C, 0x478].into_iter().find(|&p| mot(p) >> 16 == 0x2508 && mot(p + 4) >> 16 == 0x256B) {
+        let (debut, fin) = (mot(p) as usize & 0xFFC, mot(p + 4) as usize & 0xFFC);
+        for o in (debut..fin).step_by(4) {
+            h.mem.w32((o - debut) as u32, mot(o));
+        }
+    }
     // CIC 6105 : après le vrai démarrage, la RDRAM contient en 0x2FE1C0 un mot du code de l'IPL3
     // (`sw s7,0x14(t0)`, ROM 0x750) ; Donkey Kong 64 le vérifie et se bloque s'il manque. Le démarrage étant
     // reproduit sans exécuter l'IPL3, ce mot est posé ici.
     if seed == 0x91 {
         h.mem.w32(0x2F_E1C0, u32::from_be_bytes(rom[0x750..0x754].try_into().unwrap()));
+        // Le second (`sw t1,0x10(t0)`) : sans lui, Banjo-Tooie abîme ses propres données et son introduction ne part pas.
+        h.mem.w32(0x2F_B1F4, 0xAD09_0010);
         // La fin de l'IPL3 6105 (ROM 0x554..0x888) est recopiée en RDRAM 4 et exécutée de là ; Perfect Dark
         // relit un de ses mots (0xA00002E8) et se bloque s'il manque.
         for o in (0x554..0x888).step_by(4) {
@@ -643,7 +716,7 @@ fn boot(h: &mut Host, rom: &[u8], seed: u32) {
     h.cop0.reg[15] = 0x0B22;
     let c: *mut Cpu = &mut *h.cpu;
     h.cpu.host = c as *mut ();
-    let f = new_fiber(h, entry);
+    let f = new_fiber(h, entry, false);
     h.cur = f;
 }
 
@@ -656,7 +729,14 @@ pub fn entry_point(rom: &[u8]) -> u32 {
 pub fn principal(args: &[String]) {
     plantage::surveiller();
     let cfg = parse_args(args);
-    let code = match charge::charger(&cfg.rom, &cfg.dir) {
+    let mods = cfg.mods.as_deref().map(mods::lister).unwrap_or_default();
+    let jeu = (|| {
+        let mods = if let Some(c) = &cfg.correctifs { mods::imposer(mods, c)? } else { mods };
+        let r = n64recomp::rom::Rom::depuis(mods::contenu(&cfg.rom, &mods)?);
+        mods::reserver(&cfg.dir, &r.data, &mods::fichiers(&cfg.rom, &mods), &mods)?;
+        Ok::<_, String>((charge::charger(&r, &cfg.dir)?, r.data, mods))
+    })();
+    let (code, rom, mods) = match jeu {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{} : {e}", cfg.rom.display());
@@ -665,15 +745,15 @@ pub fn principal(args: &[String]) {
     };
     window::init_opts();
     if cfg.headless {
-        run(cfg, code);
+        run(cfg, rom, mods, code);
     }
     let title = format!("N64 natif — {}", cfg.rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
     let dir = cfg.dir.clone();
-    window::run(title, dir, Box::new(move || run(cfg, code)));
+    window::run(title, dir, Box::new(move || run(cfg, rom, mods, code)));
 }
 
 pub fn parse_args(a: &[String]) -> Config {
-    let mut cfg = Config { rom: PathBuf::new(), dir: PathBuf::from("."), frames: 0, headless: false, log: false };
+    let mut cfg = Config { rom: PathBuf::new(), dir: PathBuf::from("."), frames: 0, headless: false, log: false, mods: None, correctifs: None };
     let mut i = 1;
     while i < a.len() {
         match a[i].as_str() {
@@ -684,6 +764,14 @@ pub fn parse_args(a: &[String]) -> Config {
             "--frames" if i + 1 < a.len() => {
                 i += 1;
                 cfg.frames = a[i].parse().unwrap_or(0);
+            }
+            "--mods" if i + 1 < a.len() => {
+                i += 1;
+                cfg.mods = Some(PathBuf::from(&a[i]));
+            }
+            "--correctifs" if i + 1 < a.len() => {
+                i += 1;
+                cfg.correctifs = Some(a[i].clone());
             }
             "--headless" => cfg.headless = true,
             "--log" => cfg.log = true,

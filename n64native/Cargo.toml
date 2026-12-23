@@ -10,10 +10,12 @@ n64rt = { path = "../n64rt" }
 corosensei = "0.3"
 n64recomp = { path = "../n64recomp" }
 memmap2 = "0.9"
+png = "0.18"
 wgpu = "30"
 winit = "0.30"
 cpal = "0.18"
 gilrs = "0.11"
-egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui = { version = "0.38", default-features = false }
+epaint_default_fonts = "0.38"
 egui-wgpu = { version = "0.38", default-features = false }
 egui-winit = { version = "0.38", default-features = false }

@@ -50,6 +50,9 @@ fn detect_avec(rapide: bool) -> Result<OwnedTargetIsa, String> {
         f.set("regalloc_algorithm", "single_pass").map_err(|e| e.to_string())?;
     }
     f.set("enable_verifier", "false").map_err(|e| e.to_string())?;
+    // Windows agrandit la pile page après page : un cadre de plus de 4 Ko doit toucher chacune, sinon il saute la page de garde.
+    f.set("enable_probestack", "true").map_err(|e| e.to_string())?;
+    f.set("probestack_strategy", "inline").map_err(|e| e.to_string())?;
     // N64_CPU_BASE=1 : jeu d'instructions de base (x86-64 SSE2 seul), pour vérifier les vieux processeurs.
     let b = cranelift_native::builder_with_options(std::env::var_os("N64_CPU_BASE").is_none())?;
     b.finish(settings::Flags::new(f)).map_err(|e| e.to_string())
@@ -72,6 +75,7 @@ pub fn compile(p: &Program, ri: usize, base: usize, isa: &OwnedTargetIsa, ctx: &
         let b = FunctionBuilder::new(&mut ctx.func, fctx);
         let mut e = E::new(p, ri, b, cc, registres);
         e.base = base as u32;
+        e.ri = (ri + base) as u32;
         e.region();
         e.b.seal_all_blocks();
         e.b.finalize(isa.frontend_config());
@@ -199,6 +203,7 @@ enum S {
     Exception,
     Cache,
     Unhandled,
+    Defaut,
 }
 
 impl S {
@@ -220,6 +225,7 @@ impl S {
             S::Exception => offset_of!(Slow, exception),
             S::Cache => offset_of!(Slow, cache),
             S::Unhandled => offset_of!(Slow, unhandled),
+            S::Defaut => offset_of!(Slow, defaut),
         }) as i32
     }
 }
@@ -247,10 +253,16 @@ struct E<'a> {
     /// Registres que la région peut modifier : les seuls à réécrire dans `Cpu`.
     dirty: [bool; 34],
     base: u32,
+    /// Numéro de la région traduite, noté dans chaque cadre d'appel.
+    ri: u32,
     /// CU1 déjà vérifié depuis le début du bloc et le dernier appel (un appel peut changer de fil).
     cu1_vu: bool,
     /// Adresse du saut quand l'instruction émise est sa case de délai.
     saut: Option<u32>,
+    /// Adresse de l'instruction émise (défaut du TLB sur une donnée).
+    ici: u32,
+    /// Fin des instructions déjà comptées (voir `avance`).
+    fin: u32,
 }
 
 /// Ce qu'un appel vers l'hôte peut lire ou changer dans les registres MIPS.
@@ -327,7 +339,7 @@ impl<'a> E<'a> {
         dirty[0] = false;
         let mut vars = [None; 34];
         // Chargement des registres dans le bloc d'entrée, avant l'aiguillage.
-        let mut e = E { p, r, b, cc, c, labels, dispatch, sigs: HashMap::new(), vars, dirty, base: 0, cu1_vu: false, saut: None };
+        let mut e = E { p, r, b, cc, c, labels, dispatch, sigs: HashMap::new(), vars, dirty, base: 0, ri: 0, cu1_vu: false, saut: None, ici: 0, fin: 0 };
         for (n, &u) in used.iter().enumerate() {
             if u {
                 let v = e.b.declare_var(I64);
@@ -416,8 +428,31 @@ impl<'a> E<'a> {
         let sp = self.b.ins().load(I64, tr(), self.c, SLOW);
         let fp = self.b.ins().load(I64, tr(), sp, f.off());
         // Accès mémoire lents : le moteur ne touche ni aux registres, ni aux fils.
-        let sync = if matches!(f, S::R8 | S::R16 | S::R32 | S::R64 | S::W8 | S::W16 | S::W32 | S::W64) { Sync::None } else { Sync::Full };
+        let sync = if matches!(f, S::R8 | S::R16 | S::R32 | S::R64 | S::W8 | S::W16 | S::W32 | S::W64 | S::Defaut) { Sync::None } else { Sync::Full };
         self.call_ptr(fp, params, rets, args, sync)
+    }
+
+    /// Cycles comptés d'avance quand rien n'est encore exécuté à partir de `a`. Un bloc est compté à son entrée, et ses bornes
+    /// dépendent de l'ordre de découverte : l'hôte ne doit voir que l'heure exacte de l'instruction, sinon le même jeu
+    /// diverge d'un lancement à l'autre (GoldenEye).
+    fn avance(&self, a: u32) -> i64 {
+        self.fin.saturating_sub(a) as i64 / 4 * CYCLES_PAR_INSTRUCTION
+    }
+    /// Rend `n` cycles au budget (les reprend s'il est négatif).
+    fn rendre(&mut self, n: i64) {
+        if n != 0 {
+            let cy = self.b.ins().load(I64, tr(), self.c, CYCLES);
+            let cy = self.b.ins().iadd_imm(cy, n);
+            self.b.ins().store(tr(), cy, self.c, CYCLES);
+        }
+    }
+    /// `slow` à l'heure exacte de l'instruction en cours.
+    fn a_l_heure(&mut self, f: S, params: &[Type], rets: &[Type], args: &[Value]) -> Option<Value> {
+        let n = self.avance(self.ici + 4);
+        self.rendre(n);
+        let r = self.slow(f, params, rets, args);
+        self.rendre(-n);
+        r
     }
 
     fn help(&mut self, k: usize, params: &[Type], rets: &[Type], args: &[Value]) -> Option<Value> {
@@ -520,6 +555,41 @@ impl<'a> E<'a> {
         self.b.ins().iadd(pg, o)
     }
 
+    /// Chemin lent d'un accès aux données : hors de KSEG0/1, l'hôte lève le défaut du TLB s'il y a lieu, puis on continue ici.
+    /// Le gestionnaire du jeu rend les registres tels quels : rien n'est relu, et seul le pointeur de pile, dont il peut se servir,
+    /// est rangé avant (les ranger tous à chaque accès coûtait 40 % de temps de plus au code de tous les jeux).
+    /// `suivi` : l'accès lent qui vient ensuite reprend lui-même les cycles rendus (voir `Cpu::avance`).
+    fn defaut(&mut self, a: Value, write: bool, suivi: bool) {
+        if let Some(v) = self.vars[29].filter(|_| self.dirty[29]) {
+            let x = self.b.use_var(v);
+            self.b.ins().store(tr(), x, self.c, reg_off(29));
+        }
+        let epc = self.saut.unwrap_or(self.ici);
+        let n = self.avance(self.ici + 4);
+        let code = if write { 3 } else { 2 } | if self.saut.is_some() { 0x100 } else { 0 } | if suivi { (n as u32) << 16 } else { 0 };
+        if !suivi {
+            self.rendre(n);
+        }
+        let (c, pv, cv) = (self.c, self.i32c(epc), self.i32c(code));
+        self.slow(S::Defaut, &[I64, I32, I32, I32], &[], &[c, pv, a, cv]);
+        if !suivi {
+            self.rendre(-n);
+        }
+    }
+
+    /// Même contrôle avant une aide qui fait elle-même l'accès (LWL, SWR…).
+    fn posee(&mut self, a: Value, write: bool) {
+        let pg = self.page(a, write);
+        let lent = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.ins().brif(pg, cont, &[], lent, &[]);
+        self.b.set_cold_block(lent);
+        self.b.switch_to_block(lent);
+        self.defaut(a, write, false);
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+    }
+
     /// Lecture de `ty` (I8, I16, I32, I64) : chemin rapide par la table des pages, sinon aide lente.
     fn load(&mut self, a: Value, ty: Type) -> Value {
         let pg = self.page(a, false);
@@ -555,6 +625,7 @@ impl<'a> E<'a> {
         self.b.ins().jump(join, &[v.into()]);
         self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
+        self.defaut(a, false, true);
         let (f, m) = match ty {
             I8 => (S::R8, !0u32),
             I16 => (S::R16, !1),
@@ -601,6 +672,7 @@ impl<'a> E<'a> {
         self.b.ins().jump(join, &[]);
         self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
+        self.defaut(a, true, true);
         let (f, m) = match ty {
             I8 => (S::W8, !0u32),
             I16 => (S::W16, !1),
@@ -668,11 +740,15 @@ impl<'a> E<'a> {
         let c = self.c;
         let av = self.i32c(a);
         let cv = self.i32c(code);
+        let n = self.avance(a + 4);
+        self.rendre(n);
         let x = self.slow(S::Exception, &[I64, I32, I32], &[I32], &[c, av, cv]).unwrap();
         self.ret_if_ne(x, a + 4);
+        self.rendre(-n);
     }
 
     fn unhandled(&mut self, a: u32) {
+        self.rendre(self.avance(a));
         let c = self.c;
         let av = self.i32c(a);
         let x = self.slow(S::Unhandled, &[I64, I32], &[I32], &[c, av]).unwrap();
@@ -689,7 +765,8 @@ impl<'a> E<'a> {
         let c = self.c;
         let pv = self.i32c(pc);
         let r = self.slow(S::Event, &[I64, I32], &[I32], &[c, pv]).unwrap();
-        self.ret_if_ne(r, pc);
+        // Code vu par le TLB : sa page a pu être retirée pendant l'événement, l'aiguillage revérifie (aucune adresse n'est impaire).
+        self.ret_if_ne(r, if pc >> 30 == 2 { pc } else { 1 });
     }
 
     /// Saut calculé (`jr`) vers `t` : événements dus servis avant d'y aller.
@@ -738,11 +815,13 @@ impl<'a> E<'a> {
             self.b.ins().store(tr(), z, self.c, CYCLES);
             self.event(t);
         } else if t <= from {
-            if from - t == 8 && self.word(t).is_some_and(|w| w >> 26 == 3) && self.word(t + 4) == Some(0) && self.word(from + 4) == Some(0) {
+            // Boucle à cheval sur deux pages du TLB : l'image ne contient pas toujours l'autre, on ne la reconnaît jamais.
+            let entiere = t >> 30 == 2 || t >> 12 == (from + 4) >> 12;
+            if entiere && from - t == 8 && self.word(t).is_some_and(|w| w >> 26 == 3) && self.word(t + 4) == Some(0) && self.word(from + 4) == Some(0) {
                 let c = self.c;
                 self.help(aide::REPOS, &[I64], &[], &[c]);
             }
-            if let Some(l) = attente_memoire(|a| self.word(a), t, from) {
+            if let Some(l) = if entiere { attente_memoire(|a| self.word(a), t, from) } else { None } {
                 // Toutes les cases relues sont en RDRAM : elles ne changent qu'à un événement, on y passe.
                 let mut ok = None;
                 for (base, off) in l {
@@ -774,6 +853,7 @@ impl<'a> E<'a> {
         let c = self.c;
         let tv = self.i32c(t);
         let rv = self.i32c(ret);
+        let moi = self.i32c(self.ri);
         let x = match self.p.seedmap.get(&(t, self.r.image)) {
             Some(&ri) => {
                 let gens = self.b.ins().load(I64, tr(), self.c, GENS);
@@ -783,9 +863,9 @@ impl<'a> E<'a> {
                     g = self.b.ins().iadd(g, v);
                 }
                 let riv = self.i32c(ri as u32 + self.base);
-                self.help(aide::CALL_REGION, &[I64, I32, I32, I32, I32], &[I64], &[c, riv, g, tv, rv]).unwrap()
+                self.help(aide::CALL_REGION, &[I64, I32, I32, I32, I32, I32], &[I64], &[c, riv, g, tv, rv, moi]).unwrap()
             }
-            None => self.help(aide::CALL_DYN, &[I64, I32, I32], &[I64], &[c, tv, rv]).unwrap(),
+            None => self.help(aide::CALL_DYN, &[I64, I32, I32, I32], &[I64], &[c, tv, rv, moi]).unwrap(),
         };
         self.ret_if_some(x);
     }
@@ -898,14 +978,18 @@ impl<'a> E<'a> {
         let c = self.c;
         let av = self.i32c(epc);
         let cv = self.i32c(code);
+        let n = self.avance(epc);
+        self.rendre(n);
         let x = self.slow(S::Exception, &[I64, I32, I32], &[I32], &[c, av, cv]).unwrap();
         self.ret_if_ne(x, epc);
+        self.rendre(-n);
         self.b.ins().jump(ok, &[]);
         self.b.switch_to_block(ok);
         self.cu1_vu = true;
     }
 
     fn simple(&mut self, a: u32, i: I) -> bool {
+        self.ici = a;
         if matches!(i.op(), 0x11 | 0x31 | 0x35 | 0x39 | 0x3D) {
             self.cu1(a);
         }
@@ -1128,7 +1212,7 @@ impl<'a> E<'a> {
             0x10 => match rs {
                 0x00 | 0x01 => {
                     let rdv = self.i32c(rd as u32);
-                    let v = self.slow(S::Mfc0, &[I64, I32], &[I64], &[c, rdv]).unwrap();
+                    let v = self.a_l_heure(S::Mfc0, &[I64, I32], &[I64], &[c, rdv]).unwrap();
                     let v = if rs == 0 {
                         let v = self.b.ins().ireduce(I32, v);
                         self.sx(v)
@@ -1145,12 +1229,12 @@ impl<'a> E<'a> {
                     } else {
                         self.gr(rt)
                     };
-                    self.slow(S::Mtc0, &[I64, I32, I64], &[], &[c, rdv, t]);
+                    self.a_l_heure(S::Mtc0, &[I64, I32, I64], &[], &[c, rdv, t]);
                 }
                 0x10 => match i.funct() {
                     f @ (0x01 | 0x02 | 0x06 | 0x08) => {
                         let fv = self.i32c(f);
-                        self.slow(S::Tlb, &[I64, I32], &[], &[c, fv]);
+                        self.a_l_heure(S::Tlb, &[I64, I32], &[], &[c, fv]);
                     }
                     _ => return false,
                 },
@@ -1165,6 +1249,7 @@ impl<'a> E<'a> {
                     _ => aide::LWR,
                 };
                 let ad = self.addr(i);
+                self.posee(ad, false);
                 let t = self.gr(rt);
                 let v = self.help(k, &[I64, I32, I64], &[I64], &[c, ad, t]).unwrap();
                 self.sr(rt, v);
@@ -1220,13 +1305,14 @@ impl<'a> E<'a> {
                     _ => aide::SWR,
                 };
                 let ad = self.addr(i);
+                self.posee(ad, true);
                 let t = self.gr(rt);
                 self.help(k, &[I64, I32, I64], &[], &[c, ad, t]);
             }
             0x2F => {
                 let ad = self.addr(i);
                 let rtv = self.i32c(rt as u32);
-                self.slow(S::Cache, &[I64, I32, I32], &[], &[c, rtv, ad]);
+                self.a_l_heure(S::Cache, &[I64, I32, I32], &[], &[c, rtv, ad]);
             }
             0x31 => {
                 let ad = self.addr(i);
@@ -1385,6 +1471,7 @@ impl<'a> E<'a> {
         // Case de délai hors de l'image (code coupé au bord d'une copie) : l'hôte reprend au branchement,
         // qui n'a pas d'étiquette ici et sera récolté avec la mémoire complète.
         let Some(w) = self.word(a + 4) else {
+            self.rendre(self.avance(a));
             self.ret_const(a);
             return false;
         };
@@ -1455,8 +1542,9 @@ impl<'a> E<'a> {
                 continue;
             }
             if label || apres_saut {
-                let n = self.cout(a) * CYCLES_PAR_INSTRUCTION;
-                self.tick(n, a, false);
+                let n = self.cout(a);
+                self.fin = a + 4 * n as u32;
+                self.tick(n * CYCLES_PAR_INSTRUCTION, a, false);
             }
             apres_saut = !matches!(flow(a, I(self.word(a).unwrap())), Flow::Next);
             let i = I(self.word(a).unwrap());
@@ -1553,7 +1641,8 @@ impl<'a> E<'a> {
                     }
                     let c = self.c;
                     let rv = self.i32c(a + 8);
-                    let x = self.help(aide::CALL_DYN, &[I64, I32, I32], &[I64], &[c, t, rv]).unwrap();
+                    let moi = self.i32c(self.ri);
+                    let x = self.help(aide::CALL_DYN, &[I64, I32, I32, I32], &[I64], &[c, t, rv, moi]).unwrap();
                     self.ret_if_some(x);
                     if self.do_fall(a + 8) {
                         open = false;
@@ -1578,6 +1667,7 @@ impl<'a> E<'a> {
                     open = false;
                 }
                 Flow::Eret => {
+                    self.rendre(self.avance(a + 4));
                     let c = self.c;
                     let x = self.slow(S::Eret, &[I64], &[I32], &[c]).unwrap();
                     self.ret(x);

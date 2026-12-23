@@ -27,13 +27,20 @@ pub struct Save {
 
 /// Jeux à EEPROM 16 Kbits (code de jeu de l'en-tête, sans la région).
 const EEPROM_16K: &[&str] = &[
-    "NYS", "NDO", "NB7", "NFU", "NPD", "NMX", "NGU", "NNB", "NIJ", "NM8", "NPP", "NKA", "NR7", "NUB", "NGT", "NDP", "NXO", "NJF",
+    "NYS", "NDO", "NB7", "NFU", "NPD", "NMX", "NNB", "NM8", "NPP", "NR7", "NUB", "NGT",
     // Mario Party 3, Cruis'n World, Custom Robo V2, Densha de Go! 64, Doraemon 2 et 3, City Tour GP, Mahjong Juku,
     // Evangelion, Ridge Racer 64, Star Wars Episode I Racer.
     "NMV", "NCW", "NCZ", "ND6", "ND2", "N3D", "NGC", "NIM", "NEV", "NRZ", "NEP",
 ];
 
 impl Save {
+    /// État instantané : la conversation en cours avec la FlashRAM, pas le contenu des sauvegardes (voir etat.rs).
+    pub fn etat(&mut self, f: &mut crate::etat::Flux) {
+        let mut mode = self.flash_mode as u8;
+        crate::champs!(f, self.is_flash, mode, self.flash_status, self.flash_erase, self.flash_page);
+        self.flash_mode = [Flash::Read, Flash::Status, Flash::Erase, Flash::Write][mode as usize & 3];
+    }
+
     pub fn new(cfg: &Config, rom: &[u8]) -> Save {
         let code = String::from_utf8_lossy(&rom[0x3B..0x3E]).to_string();
         let ee = if EEPROM_16K.contains(&code.as_str()) { 2048 } else { 512 };
@@ -66,18 +73,28 @@ impl Save {
         &mut self.paks[ch]
     }
 
+    /// Fichier écrit à côté puis renommé : un arrêt en pleine écriture laisse l'ancienne sauvegarde entière.
+    fn ecrire(&self, nom: &str, d: &[u8]) -> bool {
+        let (f, tmp) = (self.dir.join(nom), self.dir.join(format!("{nom}.tmp")));
+        let r = std::fs::write(&tmp, d).and_then(|_| std::fs::rename(&tmp, &f));
+        if let Err(e) = &r {
+            eprintln!("[sauvegarde] {nom} : {e}");
+        }
+        r.is_ok()
+    }
+
     pub fn flush(&mut self) {
         // Exploration de préparation : elle ne touche jamais aux sauvegardes du joueur.
         if !self.dirty || std::env::var_os("N64_EXPLORATION").is_some() {
             return;
         }
-        self.dirty = false;
         let _ = std::fs::create_dir_all(&self.dir);
-        let _ = std::fs::write(self.dir.join("save.eep"), &self.eeprom);
-        let _ = std::fs::write(self.dir.join(if self.is_flash { "save.fla" } else { "save.sra" }), &self.cart);
+        let mut ok = self.ecrire("save.eep", &self.eeprom) & self.ecrire(if self.is_flash { "save.fla" } else { "save.sra" }, &self.cart);
         for (k, p) in self.paks.iter().enumerate() {
-            let _ = std::fs::write(self.dir.join(format!("pak{k}.mpk")), p);
+            ok &= self.ecrire(&format!("pak{k}.mpk"), p);
         }
+        // Écriture refusée (disque plein…) : nouvel essai à la prochaine seconde.
+        self.dirty = !ok;
     }
 }
 
@@ -160,7 +177,12 @@ pub fn cart_read(h: &mut Host, p: u32) -> u32 {
         let o = sram_off(p);
         return u32::from_be_bytes([0, 1, 2, 3].map(|k| s.cart.get(o + k).copied().unwrap_or(0)));
     }
-    0
+    bus_vide(p)
+}
+
+/// Personne ne répond (pas de lecteur 64DD) : le bus garde le bas de l'adresse. F-Zero X y reconnaît une console seule.
+pub fn bus_vide(p: u32) -> u32 {
+    (p & 0xFFFF) * 0x1_0001
 }
 
 pub fn cart_write(h: &mut Host, p: u32, v: u32) {

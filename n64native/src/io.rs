@@ -47,7 +47,8 @@ impl Io {
     pub fn new(pal: bool) -> Io {
         let hz = if pal { 50 } else { 60 };
         Io {
-            vi: [0; 14],
+            // Ligne de l'interruption : 0x3FF au démarrage, donc hors de l'image.
+            vi: { let mut v = [0; 14]; v[3] = 0x3FF; v },
             vi_period: CPU_HZ / hz,
             vi_next: 0,
             vi_lines: if pal { 625 } else { 525 },
@@ -75,6 +76,15 @@ impl Io {
     }
 }
 
+impl crate::etat::Etat for Io {
+    fn passer(&mut self, f: &mut crate::etat::Flux) {
+        crate::champs!(f, self.vi, self.vi_next, self.ai_dram, self.ai_dacrate, self.ai_bitrate, self.ai_control, self.ai_next, self.dp_next, self.sp_next, self.dp_gele);
+        let mut fifo = Vec::from(std::mem::take(&mut self.ai_fifo));
+        crate::champs!(f, fifo, self.audio_rate, self.pi_dram, self.pi_cart, self.pi_status, self.pi_dom, self.pi_next, self.si_next, self.si_dram, self.si_status);
+        self.ai_fifo = fifo.into();
+    }
+}
+
 pub fn schedule_first(h: &mut Host) {
     h.io.vi_next = h.io.vi_period;
     h.base = 0;
@@ -96,7 +106,7 @@ pub fn events(h: &mut Host, now: u64) {
     }
     if now >= h.io.sp_next {
         h.io.sp_next = u64::MAX;
-        crate::rsp::fin_tache(h);
+        crate::rsp::suite(h);
     }
     if now >= h.io.pi_next {
         h.io.pi_next = u64::MAX;
@@ -116,16 +126,22 @@ pub fn events(h: &mut Host, now: u64) {
 
 fn vi_frame(h: &mut Host) {
     h.frame += 1;
-    h.raise(MI_VI);
+    if vi_en_marche(h) {
+        h.raise(MI_VI);
+    }
     crate::video::frame(h);
     crate::prechauffe(h);
     // Mesure des arrêts : temps réel de chaque image (sans fenêtre, le jeu tourne sans attente).
     if std::env::var_os("N64_SACCADES").is_some() {
-        thread_local!(static AV: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
-        let t = std::time::Instant::now();
-        if let Some(p) = AV.with(|c| c.replace(Some(t))) {
-            eprintln!("[img] {} {:.2}", h.frame, (t - p).as_secs_f64() * 1000.0);
+        thread_local!(static AV: std::cell::Cell<Option<(std::time::Instant, u64)>> = const { std::cell::Cell::new(None) });
+        let (t, cy) = (std::time::Instant::now(), crate::cycles());
+        if let Some((p, avant)) = AV.with(|c| c.replace(Some((t, cy)))) {
+            // Temps réel, puis millions de cycles du seul fil du jeu (ne dépend presque pas de la charge de la machine).
+            eprintln!("[img] {} {:.2} {:.2}", h.frame, (t - p).as_secs_f64() * 1000.0, (cy - avant) as f64 / 1e6);
         }
+    }
+    if h.frame % 120 == 0 && std::env::var_os("N64_EXPLORATION").is_some() {
+        eprintln!("[avance] {}", h.frame);
     }
     if h.cfg.frames != 0 && h.frame >= h.cfg.frames {
         crate::video::finish(h);
@@ -143,12 +159,22 @@ fn vi_frame(h: &mut Host) {
 pub fn vi_read(h: &mut Host, _c: &mut Cpu, p: u32) -> u32 {
     let i = ((p & 0x3F) >> 2) as usize;
     if i == 4 {
-        // Ligne courante (demi-lignes).
+        // Ligne courante (demi-lignes), comptée depuis l'interruption, qui tombe à la ligne VI_INTR (2 chez libultra) et
+        // non à 0 : Pokémon Puzzle League attend la ligne 0, passée juste avant.
+        n64rt::heure_lue();
+        if !vi_en_marche(h) {
+            return 0;
+        }
         let start = h.io.vi_next - h.io.vi_period;
-        let pos = (h.now().saturating_sub(start)) * h.io.vi_lines as u64 / h.io.vi_period;
-        return (pos as u32).min(h.io.vi_lines - 1) & !1;
+        let pos = h.now().saturating_sub(start) * h.io.vi_lines as u64 / h.io.vi_period;
+        return (h.io.vi[3] + pos as u32) % h.io.vi_lines & !1;
     }
     h.io.vi.get(i).copied().unwrap_or(0)
+}
+
+/// Balayage lancé : le jeu a donné la hauteur de l'image (VI_V_SYNC) et une ligne d'interruption qu'elle contient.
+fn vi_en_marche(h: &Host) -> bool {
+    h.io.vi[6] != 0 && h.io.vi[3] < h.io.vi_lines
 }
 
 pub fn vi_write(h: &mut Host, _c: &mut Cpu, p: u32, v: u32) {
@@ -156,7 +182,14 @@ pub fn vi_write(h: &mut Host, _c: &mut Cpu, p: u32, v: u32) {
     if i == 4 {
         h.lower(MI_VI);
     } else if i < 14 {
+        let marche = vi_en_marche(h);
         h.io.vi[i] = v;
+        // Le balayage part de là. shortcut: sa position de départ sur la console est inconnue ; un quart d'image laisse aux jeux le
+        // temps de créer leurs fils (FIFA 64 : plus de 6000 cycles) et arrive avant leur premier dessin (Xena : moins de 650000).
+        if !marche && vi_en_marche(h) {
+            h.io.vi_next = h.now() + h.io.vi_period / 4;
+            h.avancer(h.io.vi_next);
+        }
     }
 }
 
@@ -188,6 +221,7 @@ pub fn ai_read(h: &mut Host, _c: &mut Cpu, p: u32) -> u32 {
     match p & 0x1F {
         0x04 => {
             // Reste à jouer du tampon courant.
+            n64rt::heure_lue();
             match h.io.ai_fifo.front() {
                 Some(&(_, len)) => {
                     let total = ai_cycles(h, len).max(1);

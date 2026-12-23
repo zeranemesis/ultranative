@@ -1,0 +1,3 @@
+# Bibliothèque C de Microsoft dans l'exécutable : sans cela, il exige VCRUNTIME140.dll, absent d'un Windows neuf.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

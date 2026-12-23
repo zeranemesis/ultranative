@@ -29,12 +29,16 @@ pub fn be32(d: &[u8], o: usize) -> u32 {
 
 impl Rom {
     pub fn load(path: &str) -> Result<Rom, String> {
-        let data = normalize(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?)?;
+        Ok(Rom::depuis(normalize(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?)?))
+    }
+
+    /// ROM déjà remise en gros-boutiste (`normalize`).
+    pub fn depuis(data: Vec<u8>) -> Rom {
         let name = String::from_utf8_lossy(&data[0x20..0x34]).trim().to_string();
         let code: String = data[0x3B..0x3F].iter().map(|&b| if b.is_ascii_alphanumeric() { b as char } else { '_' }).collect();
         let code = format!("{code}{:02X}", data[0x3F]);
         let entry = find_entry(&data);
-        Ok(Rom { data, code, name, entry })
+        Rom { data, code, name, entry }
     }
 }
 
@@ -218,13 +222,19 @@ fn copies_en_dur(c: &[u8]) -> Vec<(u32, u32, u32)> {
     out
 }
 
-fn crc32(d: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &b in d {
-        c ^= b as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+pub fn crc32(d: &[u8]) -> u32 {
+    static T: [u32; 256] = {
+        let mut t = [0; 256];
+        let mut i = 0;
+        while i < 256 * 8 {
+            if i % 8 == 0 {
+                t[i / 8] = (i / 8) as u32;
+            }
+            let c = t[i / 8];
+            t[i / 8] = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            i += 1;
         }
-    }
-    !c
+        t
+    };
+    !d.iter().fold(!0, |c, &b| (c >> 8) ^ T[(c as u8 ^ b) as usize])
 }

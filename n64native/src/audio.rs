@@ -76,6 +76,17 @@ impl Default for Audio {
     }
 }
 
+impl Audio {
+    /// Ce que le RSP garde d'une tâche de son à l'autre ; le microcode, lui, est reconnu à nouveau.
+    pub fn etat(&mut self, f: &mut crate::etat::Flux) {
+        crate::champs!(f, self.segments, self.a_in, self.a_out, self.count, self.dry_right, self.wet_left, self.wet_right, self.dry, self.wet, self.vol, self.target, self.rate, self.lp, self.table, self.env_values, self.env_steps, self.filter_count, self.filter_lut, self.tasks);
+        f.octets(&mut self.buf[..]);
+        if f.lire {
+            self.abi = None;
+        }
+    }
+}
+
 include!("audio_lut.rs");
 
 fn clamp16(x: i32) -> i16 {
@@ -94,6 +105,8 @@ fn rdot(n: usize, x: &[i16], y: &[i16]) -> i32 {
 struct M<'a> {
     b: &'a mut [u8; 0x1000],
     d: &'a mut [u8],
+    /// Copies faites vers la RDRAM : adresse, longueur.
+    ecrits: Vec<(u32, u16)>,
 }
 
 impl M<'_> {
@@ -140,9 +153,18 @@ impl M<'_> {
         self.set_d16(a, (v >> 16) as i16);
         self.set_d16(a + 2, v as i16);
     }
+    /// Même zone dans le tampon et en RDRAM (mots alignés, même ordre des octets), si aucune ne fait le tour.
+    fn blocs(&self, dmem: u16, addr: u32, count: u16) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let (b, d, n) = ((dmem & 0xFFF) as usize, self.di(addr), count as usize);
+        (b + n <= self.b.len() && d + n <= self.d.len()).then_some((b..b + n, d..d + n))
+    }
     /// Copie DMA du RSP (alignements imposés comme sur la console).
     fn load(&mut self, dmem: u16, addr: u32, count: u16) {
         let (dmem, addr, count) = (dmem & !3, addr & !7, (count + 7) & !7);
+        if let Some((b, d)) = self.blocs(dmem, addr, count) {
+            self.b[b].copy_from_slice(&self.d[d]);
+            return;
+        }
         for k in 0..count as u32 {
             let v = self.d[self.di((addr + k) ^ 3)];
             self.set_u8(dmem.wrapping_add(k as u16), v);
@@ -150,6 +172,11 @@ impl M<'_> {
     }
     fn save(&mut self, dmem: u16, addr: u32, count: u16) {
         let (dmem, addr, count) = (dmem & !3, addr & !7, (count + 7) & !7);
+        if let Some((b, d)) = self.blocs(dmem, addr, count) {
+            self.d[d].copy_from_slice(&self.b[b]);
+            self.ecrits.push((addr, count));
+            return;
+        }
         for k in 0..count as u32 {
             let v = self.u8(dmem.wrapping_add(k as u16));
             let i = self.di((addr + k) ^ 3);
@@ -157,6 +184,10 @@ impl M<'_> {
         }
     }
     fn clear(&mut self, dmem: u16, count: u16) {
+        let b = (dmem & 0xFFF) as usize;
+        if (dmem | count) & 3 == 0 && b + count as usize <= self.b.len() {
+            return self.b[b..b + count as usize].fill(0);
+        }
         for k in 0..count {
             self.set_u8(dmem.wrapping_add(k), 0);
         }
@@ -670,7 +701,7 @@ pub fn task(h: &mut Host) {
     // SAFETY : la RDRAM est un tableau de mots u32 ; on la voit en octets (même disposition que M::d*).
     let d = unsafe { std::slice::from_raw_parts_mut(rd.as_mut_ptr() as *mut u8, rd.len() * 4) };
     let mut buf = std::mem::replace(&mut a.buf, Box::new([0; 0x1000]));
-    let mut m = M { b: &mut buf, d };
+    let mut m = M { b: &mut buf, d, ecrits: Vec::new() };
     let abi = match a.abi {
         Some((ud, abi)) if ud == ucode_data => abi,
         _ => {
@@ -692,7 +723,13 @@ pub fn task(h: &mut Host) {
             a.command(&mut m, abi, w1, w2);
         }
     }
+    let ecrits = m.ecrits;
     a.buf = buf;
+    for (a, n) in ecrits {
+        for k in (0..n as u32).step_by(4096).chain([n.max(1) as u32 - 1]) {
+            h.mem.oublier(a + k);
+        }
+    }
 }
 
 const A_INIT: u32 = 1;
@@ -1023,7 +1060,7 @@ mod tests {
     fn ordre_n64() {
         let mut b = Box::new([0u8; 0x1000]);
         let mut d = vec![0u8; 0x1000];
-        let mut m = M { b: &mut b, d: &mut d };
+        let mut m = M { b: &mut b, d: &mut d, ecrits: Vec::new() };
         for k in 0..4 {
             m.set_smp(0x100, k, k as i16 + 1);
             m.set_smp(0x200, k, -(k as i16) - 1);

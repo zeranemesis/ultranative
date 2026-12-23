@@ -3,42 +3,51 @@
 Tes jeux Nintendo 64 **recompilés en natif** pour PC Windows, dans un seul lanceur. Écrit en Rust.
 
 Le code de la cartouche (MIPS) est traduit en code machine x86-64 : il n'y a pas d'interpréteur du processeur.
-L'image est dessinée par la carte graphique (Direct3D 12 ou Vulkan), dans une définition plus élevée que celle de la console.
+L'image est dessinée par la carte graphique (Vulkan, Direct3D 12 ou OpenGL), dans une définition plus élevée que celle de la console.
 
 **ultranative ne contient aucun jeu**, aucune donnée de cartouche et aucun code Nintendo : il te faut tes propres copies.
 
 ## Démarrer
 
-1. Télécharge `ultranative-0.2.0-windows-x64.zip` dans les [Releases](https://github.com/zeranemesis/ultranative/releases) et décompresse-le.
+1. Télécharge `ultranative-0.3.0-windows-x64.zip` dans les [Releases](https://github.com/zeranemesis/ultranative/releases) et décompresse-le.
 2. Copie tes cartouches sauvegardées (`.z64`, `.n64`, `.v64`) dans le dossier `jeux`.
 3. Lance `ultranative.exe`, attends que le jeu soit prêt, et joue. **Échap** ouvre le menu, **F11** passe en plein écran.
 
-Le programme n'est pas signé : Windows peut demander une confirmation. Il faut Windows 64 bits et une carte graphique
-compatible Direct3D 12 ou Vulkan. Les sauvegardes sont dans `%LOCALAPPDATA%\n64native`.
+Le programme n'est pas signé : Windows peut demander une confirmation. Rien d'autre à installer : il faut Windows 64 bits et une carte graphique
+compatible Vulkan, Direct3D 12 ou OpenGL 3.3. Les sauvegardes sont dans `%LOCALAPPDATA%\n64native`.
 
-## Réglages
+## Pendant le jeu
 
-Définition interne, écran large, filtrage des textures (celui de la console, lissé ou net), Rumble Pak, plein écran.
-Clavier ou manette.
+- **États instantanés** : six places par jeu, dans le menu pause ; **F5** sauve et **F7** charge dans la dernière place choisie.
+  Charger un état ne touche pas à la sauvegarde du jeu lui-même.
+- **Réglages** : définition interne, 4:3 ou 16:9, filtrage des textures (celui de la console, lissé ou net), Rumble Pak, plein écran.
+- Clavier ou manette.
+
+## Mods
+
+La page Mods de chaque jeu installe et active des correctifs (`.bps`, `.ips`, `.ups`, `.xdelta`), des jeux modifiés complets, des packs de
+textures (dossier ou zip de PNG aux noms « Rice ») et des codes GameShark, avec image, description et taille. Un jeu modifié a son propre dossier
+et ses propres sauvegardes. La page « Espace disque » montre et libère la place occupée. Les mods faits seulement pour émulateur peuvent ne pas
+marcher ; les packs `.hts` et `.htc` ne sont pas lus.
 
 ## État
 
-C'est une version jeune. Sur 324 cartouches essayées, 297 passent un essai automatique d'une demi-minute sans défaut
-détecté : elles démarrent, affichent, répondent et ne s'arrêtent pas. **Ce n'est pas une garantie sur tout le jeu** : peu de
-jeux ont été visités en entier, et aucune comparaison avec une vraie console n'a été faite.
+C'est une version jeune. Sur 324 cartouches essayées, 321 passent un essai automatique d'une demi-minute sans défaut détecté : elles
+démarrent, affichent, répondent et ne s'arrêtent pas. **Ce n'est pas une garantie sur tout le jeu.** Seuls Super Mario 64, Diddy Kong Racing,
+Lylat Wars et Mario Kart 64 ont été visités zone par zone, et aucune comparaison avec une vraie console n'a été faite.
 
 Connu et pas encore corrigé :
 
-- un arrêt imprévu, rare et aléatoire : sauvegarde souvent ;
-- 27 jeux avec un défaut détecté (écran noir, arrêt, image figée ou trop de calcul), dont ceux dont le microcode graphique
-  n'est pas encore reconnu : Star Wars Rogue Squadron, Battle for Naboo, Indiana Jones, World Driver Championship… ;
-- Wave Race 64 : décor cassé ;
+- Mia Hamm Soccer 64 reste noir, NHL Breakaway 98 se fige, Micro Machines 64 Turbo s'arrête au départ d'une course ;
+- Banjo-Tooie s'arrête parfois une à deux secondes la première fois qu'une scène apparaît ;
+- pas de voix dans Banjo-Tooie, Jet Force Gemini, Perfect Dark et Conker's Bad Fur Day ;
+- en 16:9, bords vides ou décor qui apparaît tard dans certains jeux ;
 - pas d'affichage à 144 images par seconde.
 
 ## Compiler
 
 ```
-cargo build --release -p n64menu
+cargo build --profile livraison -p n64menu
 ```
 
 | Dossier | Contenu |

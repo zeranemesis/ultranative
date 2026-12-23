@@ -1,10 +1,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! Lanceur Nintendo 64 : un seul menu pour tous les jeux. Les ROM déposées dans les dossiers choisis sont
 //! préparées en arrière-plan (code natif compilé une fois par jeu), puis lancées par le moteur, contenu dans ce programme (`--moteur <rom>…`).
-//! Souris, clavier (flèches, Entrée) ou manette (croix, A, Y pour les réglages).
+//! Souris, clavier (flèches, Entrée) ou manette (croix ou stick, L/R pour défiler par page, A pour jouer).
 
 mod bib;
+mod catalogue;
+mod disque;
+mod page;
 mod prep;
+mod vue;
+#[cfg(test)]
+mod ecran;
 
 use bib::{Jeu, Reglages};
 use eframe::egui;
@@ -13,7 +19,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+
+/// Résultat d'un travail fait à côté, appliqué au menu dans le fil d'affichage.
+type Fait = Box<dyn FnOnce(&mut Menu) + Send>;
 
 struct Menu {
     jeux: Vec<Jeu>,
@@ -23,55 +33,33 @@ struct Menu {
     filtre: String,
     reglages: Option<Reglages>,
     dossiers: String,
-    voir_dossiers: bool,
-    partie: Option<(usize, Child)>,
+    voir_options: bool,
+    /// Manette et clavier dans les réglages du jeu (sinon dans la grille), et ligne choisie.
+    regle: bool,
+    ligne: usize,
+    images: std::collections::HashMap<String, Option<vue::Images>>,
+    /// Numéro de l'image dessinée et vignettes lues pendant celle-ci.
+    vue: u64,
+    lectures: usize,
+    /// Titre et dossier du jeu en cours.
+    partie: Option<(String, PathBuf, Child)>,
     /// Jeu à lancer dès qu'il est prêt.
     attente: Option<usize>,
     message: String,
     gilrs: Option<gilrs::Gilrs>,
-}
-
-// Couleurs du logo et des boutons de la manette N64.
-const ROUGE: egui::Color32 = egui::Color32::from_rgb(0xE3, 0x1B, 0x23);
-const JAUNE: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xC7, 0x2C);
-const VERT: egui::Color32 = egui::Color32::from_rgb(0x2E, 0xA0, 0x43);
-const BLEU: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x5A, 0xC8);
-const FOND: egui::Color32 = egui::Color32::from_rgb(0x1C, 0x1C, 0x22);
-const CARTE: egui::Color32 = egui::Color32::from_rgb(0x2A, 0x2A, 0x33);
-
-fn theme(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = FOND;
-    v.window_fill = FOND;
-    v.extreme_bg_color = egui::Color32::from_rgb(0x14, 0x14, 0x19);
-    v.selection.bg_fill = BLEU;
-    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-    v.widgets.inactive.weak_bg_fill = CARTE;
-    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x36, 0x36, 0x42);
-    v.widgets.active.weak_bg_fill = BLEU;
-    v.hyperlink_color = JAUNE;
-    // Toujours sombre, quel que soit le thème du système.
-    ctx.set_theme(egui::ThemePreference::Dark);
-    ctx.set_visuals_of(egui::Theme::Dark, v);
-}
-
-/// Bande aux quatre couleurs du logo N64.
-fn bande(ui: &mut egui::Ui, h: f32) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
-    let q = r.width() / 4.0;
-    for (k, c) in [ROUGE, JAUNE, VERT, BLEU].into_iter().enumerate() {
-        ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(r.left() + q * k as f32, r.top()), egui::vec2(q, h)), 0.0, c);
-    }
-}
-
-/// Couleur de l'état d'un jeu (bord de sa vignette).
-fn etat_couleur(e: &Etat) -> egui::Color32 {
-    match e {
-        Etat::Pret => VERT,
-        Etat::Prep { .. } => JAUNE,
-        Etat::Echec(_) => ROUGE,
-        Etat::AFaire => egui::Color32::from_gray(90),
-    }
+    /// Direction tenue sur la manette et date du prochain pas (répétition).
+    tenu: ((i32, i32), std::time::Instant),
+    ctx: egui::Context,
+    faits: (Sender<Fait>, Receiver<Fait>),
+    /// Numéro de la dernière lecture des dossiers demandée ; vrai quand une a abouti.
+    lecture: u64,
+    lu: bool,
+    /// Numéro de la dernière mesure de l'espace disque demandée.
+    mesure: u64,
+    /// Dossier des mods, si le joueur l'a déplacé.
+    dossier_mods: Option<PathBuf>,
+    mods: Option<page::Mods>,
+    disque: Option<page::Disque>,
 }
 
 fn config() -> PathBuf {
@@ -79,37 +67,73 @@ fn config() -> PathBuf {
 }
 
 impl Menu {
-    fn new() -> Menu {
+    fn new(ctx: egui::Context) -> Menu {
         let kv = bib::lire_kv(&config());
         let dossiers = kv.get("roms").cloned().unwrap_or_else(|| prep::outils().join("jeux").to_string_lossy().into_owned());
         let p = Arc::new(Partage::default());
         p.auto.store(kv.get("auto").map(|v| v != "0").unwrap_or(true), Ordering::Relaxed);
         prep::demarrer(p.clone());
-        let mut m = Menu { jeux: Vec::new(), p, sel: 0, cols: 4, filtre: String::new(), reglages: None, voir_dossiers: false, dossiers, partie: None, attente: None, message: String::new(), gilrs: gilrs::Gilrs::new().ok() };
+        // Une installation coupée par la fermeture du lanceur ne laisse rien.
+        std::thread::spawn(|| std::fs::read_dir(bib::dossier_mods()).into_iter().flatten().flatten().for_each(|d| n64native::mods::balayer(&d.path())));
+        let mut m = Menu { ctx, faits: channel(), lecture: 0, lu: false, mesure: 0, dossier_mods: kv.get("mods").map(PathBuf::from), mods: None, disque: None, jeux: Vec::new(), p, sel: 0, cols: 4, filtre: String::new(), reglages: None, voir_options: false, regle: false, ligne: 1, images: Default::default(), vue: 0, lectures: 0, dossiers, partie: None, attente: None, message: String::new(), gilrs: gilrs::Gilrs::new().ok(), tenu: ((0, 0), std::time::Instant::now()) };
         m.rescanner();
         m
     }
 
     fn rescanner(&mut self) {
         let ds: Vec<PathBuf> = self.dossiers.split(';').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
-        self.jeux = bib::scanner(&ds);
+        (self.lecture, self.lu) = (self.lecture + 1, false);
+        let n = self.lecture;
+        self.fond(move || {
+            let (jeux, erreurs) = bib::scanner(&ds);
+            let etats = jeux.iter().map(|j| prep::etat_disque(&j.dir)).collect();
+            Box::new(move |m| if m.lecture == n { m.recevoir(jeux, etats, erreurs) })
+        });
+    }
+
+    /// Nouvelle bibliothèque : le jeu choisi et celui qui attend restent les mêmes.
+    fn recevoir(&mut self, jeux: Vec<Jeu>, etats: Vec<Etat>, erreurs: Vec<String>) {
+        let attente = self.attente.take();
+        let place = |i: usize| jeux.iter().position(|j| self.jeux.get(i).is_some_and(|a| a.rom == j.rom));
+        let (sel, attente) = (place(self.sel), attente.and_then(place));
+        (self.jeux, self.sel, self.lu) = (jeux, sel.unwrap_or(self.sel), true);
+        *self.p.attendu.lock().unwrap() = None;
+        if !erreurs.is_empty() {
+            self.message = erreurs.join(" ");
+        }
         {
             let mut e = self.p.etats.lock().unwrap();
-            for j in &self.jeux {
+            for (j, d) in self.jeux.iter().zip(etats) {
                 if !matches!(e.get(&j.code), Some(Etat::Prep { .. })) {
-                    e.insert(j.code.clone(), prep::etat_disque(&j.dir));
+                    e.insert(j.code.clone(), d);
                 }
             }
         }
-        *self.p.tous.lock().unwrap() = self.jeux.iter().map(|j| Tache { code: j.code.clone(), rom: j.rom.clone(), dir: j.dir.clone() }).collect();
+        *self.p.tous.lock().unwrap() = self.jeux.iter().map(Tache::from).collect();
         self.sel = self.sel.min(self.jeux.len().saturating_sub(1));
         self.reglages = self.jeux.get(self.sel).map(|j| Reglages::lire(&j.dir));
+        if let Some(d) = &self.disque {
+            self.mesurer(d.message.clone());
+        }
+        let (l, p) = (self.jeux.iter().map(|j| (j.rom.clone(), j.dir.clone())).collect::<Vec<_>>(), self.p.clone());
+        std::thread::spawn(move || bib::noter(&l, &p.en_jeu));
+        if let Some(i) = attente {
+            self.jouer(i);
+        }
+    }
+
+    /// Faux tant que la bibliothèque ne dit pas encore à quel dossier mènent les mods choisis.
+    fn a_jour(&self) -> bool {
+        self.lu && self.mods.as_ref().is_none_or(|m| !m.change)
     }
 
     fn sauver_config(&self) {
         let mut kv = BTreeMap::new();
         kv.insert("roms".into(), self.dossiers.clone());
         kv.insert("auto".into(), if self.p.auto.load(Ordering::Relaxed) { "1" } else { "0" }.into());
+        if let Some(d) = &self.dossier_mods {
+            kv.insert("mods".into(), d.to_string_lossy().into_owned());
+        }
         bib::ecrire_kv(&config(), &kv);
     }
 
@@ -124,7 +148,7 @@ impl Menu {
         let j = &self.jeux[i];
         let mut u = self.p.urgent.lock().unwrap();
         if !u.iter().any(|t| t.code == j.code) {
-            u.push_front(Tache { code: j.code.clone(), rom: j.rom.clone(), dir: j.dir.clone() });
+            u.push_front(Tache::from(j));
         }
     }
 
@@ -132,15 +156,18 @@ impl Menu {
         if self.partie.is_some() || i >= self.jeux.len() {
             return;
         }
+        if !self.a_jour() {
+            self.attente = Some(i);
+            return;
+        }
         match self.p.etat(&self.jeux[i].code) {
             Etat::Pret => {}
             Etat::Echec(_) => {}
-            Etat::Prep { .. } => {
-                self.attente = Some(i);
-                return;
-            }
-            _ => {
-                self.urgent(i);
+            e => {
+                *self.p.attendu.lock().unwrap() = Some(self.jeux[i].code.clone());
+                if matches!(e, Etat::AFaire | Etat::Efface) {
+                    self.urgent(i);
+                }
                 self.attente = Some(i);
                 return;
             }
@@ -148,14 +175,21 @@ impl Menu {
         let j = &self.jeux[i];
         let r = Reglages::lire(&j.dir);
         let mut c = prep::moteur();
-        c.arg(&j.rom).arg("--dir").arg(&j.dir);
+        c.arg(&j.rom).arg("--dir").arg(&j.dir).arg("--mods").arg(&j.mods).arg("--correctifs").arg(&j.correctifs);
+        if r.extraire {
+            c.env("N64_EXTRAIRE", j.mods.join("Textures extraites"));
+        }
         for (k, v) in r.env() {
             c.env(k, v);
+        }
+        // Le journal du moteur dit ce qui s'est passé si le jeu s'arrête tout seul.
+        if let Ok(f) = std::fs::File::create(j.dir.join("journal.txt")) {
+            c.stderr(f);
         }
         match c.spawn() {
             Ok(ch) => {
                 self.p.en_jeu.store(true, Ordering::Relaxed);
-                self.partie = Some((i, ch));
+                self.partie = Some((j.titre.clone(), j.dir.clone(), ch));
                 self.message = format!("En jeu : {}", j.titre);
             }
             Err(e) => self.message = format!("Lancement impossible : {e}"),
@@ -163,252 +197,218 @@ impl Menu {
     }
 
     fn suivre_partie(&mut self) {
-        let Some((i, ch)) = &mut self.partie else {
-            if let Some(i) = self.attente {
-                if self.p.etat(&self.jeux[i].code) == Etat::Pret {
+        let Some((titre, dir, ch)) = &mut self.partie else {
+            if let Some(i) = self.attente.filter(|_| self.a_jour()) {
+                let e = self.p.etat(&self.jeux[i].code);
+                if matches!(e, Etat::Pret | Etat::Echec(_)) {
                     self.attente = None;
-                    self.jouer(i);
-                } else if matches!(self.p.etat(&self.jeux[i].code), Etat::Echec(_)) {
-                    self.attente = None;
+                    *self.p.attendu.lock().unwrap() = None;
+                    match e {
+                        Etat::Echec(m) => self.message = format!("{} : préparation en échec ({m}). « Jouer » le lance quand même.", self.jeux[i].titre),
+                        _ => self.jouer(i),
+                    }
                 }
             }
             return;
         };
         let Ok(Some(st)) = ch.try_wait() else { return };
-        let i = *i;
+        let (titre, journal) = (std::mem::take(titre), dir.join("journal.txt"));
         self.partie = None;
         self.p.en_jeu.store(false, Ordering::Relaxed);
-        // Code 3 : le jeu a atteint du code pas encore traduit ; il est noté, on complète puis on relance.
-        if st.code() == Some(3) {
-            let j = &self.jeux[i];
-            let _ = std::fs::remove_file(j.dir.join("etat.txt"));
-            self.p.etats.lock().unwrap().insert(j.code.clone(), Etat::AFaire);
-            self.urgent(i);
-            self.attente = Some(i);
-            self.message = format!("{} : nouveau code trouvé, complément de préparation puis relance", j.titre);
+        self.message = match st.code() {
+            Some(0) => String::new(),
+            Some(2) => {
+                // Souvent un fichier changé hors du lanceur : la bibliothèque le retrouve.
+                self.rescanner();
+                format!("{titre} ne peut pas démarrer. {}", prep::dernieres(&prep::lire(&journal)))
+            }
+            Some(6) => "Aucune carte graphique utilisable : mets à jour son pilote.".into(),
+            c => format!("{titre} s'est arrêté tout seul (code {:x}). Détails : {}", c.unwrap_or(-1), journal.display()),
+        };
+        // Réglages peut-être changés dans le menu pause.
+        self.reglages = self.jeux.get(self.sel).map(|j| Reglages::lire(&j.dir));
+    }
+
+    /// Fichiers déposés : pour le jeu choisi, sauf une ROM ou un dossier (de ROM) hors de la page des mods.
+    fn deposer(&mut self, d: PathBuf) {
+        let ext = d.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if let (Some(p), true) = (&mut self.disque, d.is_dir()) {
+            p.vers = d.to_string_lossy().into_owned();
+        } else if matches!(&ext[..], "z64" | "n64" | "v64") || (self.mods.is_none() && d.is_dir()) || self.jeux.is_empty() {
+            let d = if d.is_dir() { d.as_path() } else { d.parent().unwrap_or(&d) }.to_string_lossy().into_owned();
+            if !self.dossiers.split(';').any(|x| x.trim() == d) {
+                self.dossiers = [self.dossiers.trim_matches(';'), &d].join(";");
+            }
+            self.sauver_config();
+            self.rescanner();
         } else {
-            self.message.clear();
+            if self.mods.is_none() {
+                self.ouvrir_mods();
+            }
+            self.installer(d, None);
         }
     }
 
-    fn manette(&mut self) -> (i32, bool, bool) {
-        let (mut d, mut a, mut y) = (0, false, false);
-        if let Some(g) = &mut self.gilrs {
-            while let Some(ev) = g.next_event() {
-                if let gilrs::EventType::ButtonPressed(b, _) = ev.event {
-                    match b {
-                        gilrs::Button::DPadLeft => d = -1,
-                        gilrs::Button::DPadRight => d = 1,
-                        gilrs::Button::DPadUp => d = -(self.cols as i32),
-                        gilrs::Button::DPadDown => d = self.cols as i32,
-                        gilrs::Button::South | gilrs::Button::Start => a = true,
-                        gilrs::Button::North => y = true,
-                        _ => {}
-                    }
+    fn regler(&mut self, ligne: usize, d: i32) {
+        if let Some(r) = &mut self.reglages {
+            r.changer(ligne, d);
+            r.ecrire(&self.jeux[self.sel].dir);
+        }
+    }
+
+    /// Oublie la préparation d'un jeu et la recommence.
+    fn refaire(&mut self, i: usize) {
+        let j = &self.jeux[i];
+        let _ = std::fs::remove_file(j.dir.join("etat.txt"));
+        self.p.etats.lock().unwrap().insert(j.code.clone(), Etat::AFaire);
+        self.images.remove(&j.code);
+        self.urgent(i);
+    }
+
+    /// Commandes de la manette : direction (répétée tant qu'elle est tenue) et boutons.
+    fn manette(&mut self) -> Cmd {
+        use gilrs::{Axis, Button};
+        let mut c = Cmd::default();
+        let Some(g) = &mut self.gilrs else { return c };
+        while let Some(ev) = g.next_event() {
+            if let gilrs::EventType::ButtonPressed(b, _) = ev.event {
+                match b {
+                    Button::South | Button::Start => c.a = true,
+                    Button::East | Button::West => c.b = true,
+                    Button::North => c.y = true,
+                    Button::LeftTrigger2 => c.z = true,
+                    _ => {}
                 }
             }
         }
-        (d, a, y)
+        // En jeu, la manette est au jeu.
+        if self.partie.is_some() {
+            return Cmd::default();
+        }
+        let d = g.gamepads().next().map_or((0, 0), |(_, m)| {
+            let (x, y) = (m.value(Axis::LeftStickX), m.value(Axis::LeftStickY));
+            let t = |b| m.is_pressed(b) as i32;
+            let h = t(Button::DPadRight) - t(Button::DPadLeft) + (x > 0.5) as i32 - (x < -0.5) as i32;
+            let v = t(Button::DPadDown) - t(Button::DPadUp) + (y < -0.5) as i32 - (y > 0.5) as i32;
+            (h.signum(), v.signum() + PAGE * (t(Button::RightTrigger) - t(Button::LeftTrigger)))
+        });
+        let t = std::time::Instant::now();
+        let nouveau = d != self.tenu.0;
+        if d == (0, 0) || (!nouveau && t < self.tenu.1) {
+            self.tenu.0 = d;
+            return c;
+        }
+        self.tenu = (d, t + std::time::Duration::from_millis(if nouveau { 400 } else { 90 }));
+        (c.dx, c.dy) = d;
+        c
+    }
+
+    fn clavier(&self, ctx: &egui::Context, c: &mut Cmd) {
+        // Pendant la saisie d'un dossier, le clavier est au texte.
+        if self.voir_options || self.disque.is_some() && ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        ctx.input(|i| {
+            let t = |k| i.key_pressed(k) as i32;
+            c.dx += t(egui::Key::ArrowRight) - t(egui::Key::ArrowLeft);
+            c.dy += t(egui::Key::ArrowDown) - t(egui::Key::ArrowUp) + PAGE * (t(egui::Key::PageDown) - t(egui::Key::PageUp));
+            c.a |= i.key_pressed(egui::Key::Enter);
+            c.b |= i.key_pressed(egui::Key::Escape);
+            c.y |= i.key_pressed(egui::Key::F2) || (self.titre_page().is_some() && i.key_pressed(egui::Key::Delete));
+            c.z |= i.key_pressed(egui::Key::F3);
+        });
     }
 }
 
-fn etat_texte(e: &Etat) -> (String, Option<f32>) {
+/// Rangées sautées par L et R (Page précédente et suivante).
+const PAGE: i32 = 3;
+
+#[derive(Default)]
+struct Cmd {
+    dx: i32,
+    dy: i32,
+    a: bool,
+    b: bool,
+    y: bool,
+    z: bool,
+}
+
+/// État en clair, pour la préparation en ligne de commande.
+fn etat_texte(e: &Etat) -> String {
     match e {
-        Etat::AFaire => ("À préparer".into(), None),
-        Etat::Prep { etape, avance } => (format!("{etape} {:.0} %", avance * 100.0), Some(*avance)),
-        Etat::Pret => ("Prêt".into(), None),
-        Etat::Echec(m) => (format!("Échec : {m}"), None),
+        Etat::AFaire | Etat::Efface => "à préparer".into(),
+        Etat::Prep { avance } => format!("préparation {:.0} %", avance * 100.0),
+        Etat::Pret => "prêt".into(),
+        Etat::Echec(m) => format!("échec : {m}"),
     }
 }
 
 impl eframe::App for Menu {
+    /// Fermeture : les préparations en cours sont arrêtées, elles reprendront la prochaine fois.
+    fn on_exit(&mut self) {
+        self.p.en_jeu.store(true, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
     fn ui(&mut self, racine: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.image(racine);
+    }
+}
+
+impl Menu {
+    /// Une image du lanceur : travaux finis, commandes, dessin.
+    fn image(&mut self, racine: &mut egui::Ui) {
         let ctx = racine.ctx().clone();
-        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        // Fluide à la manette, au repos sinon ; pendant une partie, presque rien.
+        let manette = self.gilrs.as_ref().is_some_and(|g| g.gamepads().next().is_some());
+        ctx.request_repaint_after(std::time::Duration::from_millis(if self.partie.is_some() { 500 } else if manette { 33 } else { 200 }));
         self.suivre_partie();
+        while let Ok(f) = self.faits.1.try_recv() {
+            f(self);
+        }
+        let deposes: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        for d in deposes {
+            self.deposer(d);
+        }
         let visibles: Vec<usize> = (0..self.jeux.len()).filter(|&i| self.filtre.is_empty() || self.jeux[i].titre.to_lowercase().contains(&self.filtre.to_lowercase())).collect();
-        // Navigation clavier et manette dans la grille.
-        let (mut d, mut a, _y) = self.manette();
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::ArrowRight) {
-                d = 1;
-            }
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                d = -1;
-            }
-            if i.key_pressed(egui::Key::ArrowDown) {
-                d = self.cols as i32;
-            }
-            if i.key_pressed(egui::Key::ArrowUp) {
-                d = -(self.cols as i32);
-            }
-            if i.key_pressed(egui::Key::Enter) {
-                a = true;
-            }
-        });
-        if d != 0 && !visibles.is_empty() {
-            let pos = visibles.iter().position(|&i| i == self.sel).unwrap_or(0) as i32;
-            let n = (pos + d).clamp(0, visibles.len() as i32 - 1) as usize;
-            self.choisir(visibles[n]);
+        let mut c = self.manette();
+        self.clavier(&ctx, &mut c);
+        // Le jeu choisi reste visible quand la recherche change.
+        let mut bouge = false;
+        if let (false, Some(&i)) = (visibles.contains(&self.sel), visibles.first()) {
+            self.choisir(i);
+            bouge = true;
         }
-        if a {
-            self.jouer(self.sel);
+        if self.partie.is_some() && self.titre_page().is_some() {
+            // Un jeu tourne : ses mods ne changent pas sous lui.
+        } else if self.disque.is_some() {
+            self.commandes_disque(&c);
+        } else if self.mods.is_some() {
+            self.commandes_mods(&c);
+        } else if c.z {
+            self.ouvrir_mods();
+        } else if c.y && !self.jeux.is_empty() {
+            self.regle = !self.regle;
+        } else if self.regle {
+            self.ligne = (self.ligne as i32 + c.dy.signum()).clamp(1, vue::REGLAGES as i32) as usize;
+            if c.dx != 0 || c.a {
+                self.regler(self.ligne, if c.dx < 0 { -1 } else { 1 });
+            }
+            self.regle &= !c.b;
+        } else if !visibles.is_empty() {
+            if (c.dx, c.dy) != (0, 0) {
+                let pos = visibles.iter().position(|&i| i == self.sel).unwrap_or(0) as i32;
+                self.choisir(visibles[(pos + c.dx + c.dy * self.cols as i32).clamp(0, visibles.len() as i32 - 1) as usize]);
+                bouge = true;
+            }
+            if c.a {
+                self.jouer(self.sel);
+            }
+            if c.b && self.attente.take().is_some() {
+                *self.p.attendu.lock().unwrap() = None;
+            }
         }
-
-        egui::Panel::top("haut").show(racine, |ui| {
-            bande(ui, 6.0);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("NINTENDO").size(24.0).strong().italics().color(egui::Color32::WHITE));
-                for (c, col) in [("6", ROUGE), ("4", VERT)] {
-                    ui.add_space(-6.0);
-                    ui.label(egui::RichText::new(c).size(28.0).strong().color(col));
-                }
-                ui.add_space(16.0);
-                ui.label("Rechercher");
-                ui.text_edit_singleline(&mut self.filtre);
-                let prets = self.jeux.iter().filter(|j| self.p.etat(&j.code) == Etat::Pret).count();
-                ui.label(format!("{prets} / {} prêts", self.jeux.len()));
-                if ui.button("Dossiers des ROM").clicked() {
-                    self.voir_dossiers = !self.voir_dossiers;
-                }
-                let mut auto = self.p.auto.load(Ordering::Relaxed);
-                if ui.checkbox(&mut auto, "Préparer tous les jeux en arrière-plan").changed() {
-                    self.p.auto.store(auto, Ordering::Relaxed);
-                    self.sauver_config();
-                }
-            });
-            if self.voir_dossiers {
-                ui.horizontal(|ui| {
-                    ui.label("Dossiers (séparés par ;)");
-                    ui.add(egui::TextEdit::singleline(&mut self.dossiers).desired_width(600.0));
-                    if ui.button("Appliquer").clicked() {
-                        self.sauver_config();
-                        self.rescanner();
-                        self.voir_dossiers = false;
-                    }
-                });
-            }
-        });
-
-        egui::Panel::bottom("bas").show(racine, |ui| {
-            let en_cours: Vec<String> = self.p.etats.lock().unwrap().iter().filter_map(|(c, e)| if let Etat::Prep { etape, avance } = e { Some(format!("{c} : {etape} {:.0} %", avance * 100.0)) } else { None }).collect();
-            ui.horizontal(|ui| {
-                if let Some(i) = self.attente {
-                    ui.label(format!("Lancement de {} dès qu'il est prêt…", self.jeux[i].titre));
-                }
-                ui.label(if en_cours.is_empty() { "Aucune préparation en cours".to_string() } else { format!("Préparation — {}", en_cours.join(", ")) });
-                if !self.message.is_empty() {
-                    ui.label(&self.message);
-                }
-            });
-        });
-
-        egui::Panel::right("droite").min_size(300.0).show(racine, |ui| {
-            let Some(j) = self.jeux.get(self.sel) else {
-                ui.label("Aucun jeu trouvé. Indiquez le dossier de vos ROM (.z64, .n64, .v64) avec « Dossiers des ROM ».");
-                return;
-            };
-            ui.heading(&j.titre);
-            ui.label(&j.tags);
-            ui.label(format!("Code {}", j.code.to_uppercase()));
-            let (t, av) = etat_texte(&self.p.etat(&j.code));
-            ui.label(t);
-            if let Some(a) = av {
-                ui.add(egui::ProgressBar::new(a));
-            }
-            ui.add_space(8.0);
-            let i = self.sel;
-            ui.horizontal(|ui| {
-                if ui.add_enabled(self.partie.is_none(), egui::Button::new("▶ Jouer")).clicked() {
-                    self.jouer(i);
-                }
-                if ui.button("Reconstruire").clicked() {
-                    let j = &self.jeux[i];
-                    let _ = std::fs::remove_file(j.dir.join("etat.txt"));
-                    self.p.etats.lock().unwrap().insert(j.code.clone(), Etat::AFaire);
-                    self.urgent(i);
-                }
-            });
-            ui.separator();
-            ui.label("Réglages du jeu");
-            let dir = self.jeux[i].dir.clone();
-            if let Some(r) = &mut self.reglages {
-                let mut ch = false;
-                let aide = |ui: &mut egui::Ui, t: &str| {
-                    ui.label(egui::RichText::new(t).small().color(egui::Color32::from_gray(160)));
-                    ui.add_space(4.0);
-                };
-                ch |= ui.add(egui::Slider::new(&mut r.echelle, 1..=8).text("Définition")).changed();
-                aide(ui, "Multiple de la résolution de la console (320×240). 1× : pixels d'origine.");
-                ch |= ui.checkbox(&mut r.large, "Écran large 16:9").changed();
-                aide(ui, "Le monde 3D s'étend sur les côtés ; l'interface du jeu reste en 4:3, rien de caché n'apparaît.");
-                egui::ComboBox::from_label("Textures")
-                    .selected_text(["Console (3 points)", "Lissées", "Nettes"][r.textures as usize])
-                    .show_ui(ui, |ui| {
-                        for (v, t) in ["Console (3 points)", "Lissées", "Nettes"].into_iter().enumerate() {
-                            ch |= ui.selectable_value(&mut r.textures, v as u32, t).changed();
-                        }
-                    });
-                aide(ui, "Console : le lissage à 3 points de la N64, fidèle. Lissées : filtrage PC. Nettes : sans lissage.");
-                ch |= ui.checkbox(&mut r.lisse, "Mise à l'échelle lissée").changed();
-                aide(ui, "Décoché : pixels carrés à l'agrandissement jusqu'à la fenêtre.");
-                ch |= ui.checkbox(&mut r.rumble, "Rumble Pak (vibrations)").changed();
-                aide(ui, "Branche le Rumble Pak à la place du Controller Pak : la manette vibre dans les jeux compatibles.");
-                ch |= ui.checkbox(&mut r.plein, "Plein écran").changed();
-                aide(ui, "Tout se change aussi en jeu : Échap ou Select ouvre le menu pause.");
-                if ch {
-                    r.ecrire(&dir);
-                }
-            }
-            ui.separator();
-            ui.small("Clavier en jeu : flèches = stick, X = A, C = B, Z = Z, Entrée = Start, A/S = L/R, IJKL = boutons C, TFGH = croix, Échap = menu pause.");
-        });
-
-        egui::CentralPanel::default().show(racine, |ui| {
-            let w = 230.0;
-            self.cols = ((ui.available_width() / (w + 8.0)) as usize).max(1);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("jeux").spacing([8.0, 8.0]).show(ui, |ui| {
-                    for (k, &i) in visibles.iter().enumerate() {
-                        let j = &self.jeux[i];
-                        let e = self.p.etat(&j.code);
-                        let (t, _) = etat_texte(&e);
-                        let choisi = i == self.sel;
-                        let r = egui::Frame::new()
-                            .fill(if choisi { egui::Color32::from_rgb(0x33, 0x33, 0x40) } else { CARTE })
-                            .stroke(egui::Stroke::new(if choisi { 2.5 } else { 1.0 }, if choisi { BLEU } else { egui::Color32::from_gray(60) }))
-                            .corner_radius(8)
-                            .inner_margin(egui::Margin { left: 14, right: 8, top: 8, bottom: 8 })
-                            .show(ui, |ui| {
-                                ui.set_width(w - 24.0);
-                                ui.set_height(66.0);
-                                ui.vertical(|ui| {
-                                    ui.add(egui::Label::new(egui::RichText::new(&j.titre).strong().size(15.0).color(egui::Color32::WHITE)).truncate());
-                                    ui.add(egui::Label::new(egui::RichText::new(&j.tags).small().color(egui::Color32::from_gray(150))).truncate());
-                                    ui.add(egui::Label::new(egui::RichText::new(t).small().color(etat_couleur(&e))).truncate());
-                                });
-                            });
-                        // Bord gauche à la couleur de l'état (vert prêt, jaune en préparation, rouge échec).
-                        let b = r.response.rect;
-                        ui.painter().rect_filled(egui::Rect::from_min_size(b.min + egui::vec2(1.0, 6.0), egui::vec2(5.0, b.height() - 12.0)), 2, etat_couleur(&e));
-                        let r = r.response.interact(egui::Sense::click());
-                        if r.clicked() {
-                            self.choisir(i);
-                        }
-                        if r.double_clicked() {
-                            self.jouer(i);
-                        }
-                        if i == self.sel && d != 0 {
-                            r.scroll_to_me(None);
-                        }
-                        if (k + 1) % self.cols == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            });
-        });
+        self.dessiner(racine, &visibles, bouge);
     }
 }
 
@@ -423,20 +423,32 @@ fn main() -> eframe::Result {
         let p = Partage::default();
         let mut echecs = 0;
         for r in &args[1..] {
-            let Some(j) = bib::scanner_un(std::path::Path::new(r)) else { continue };
-            let t = Tache { code: j.code.clone(), rom: j.rom.clone(), dir: j.dir.clone() };
-            let e = prep::preparer(&p, &t);
+            let Some(mut j) = bib::scanner_un(std::path::Path::new(r), &bib::dossier_mods()) else { continue };
+            let e = match bib::corriger(&mut j) {
+                Ok(()) => prep::preparer(&p, &Tache::from(&j), true),
+                Err(e) => Etat::Echec(e),
+            };
             if let Etat::Echec(m) = &e {
                 echecs += 1;
                 let _ = std::fs::write(j.dir.join("etat.txt"), format!("echec {m}\n"));
             }
-            println!("{} [{}] : {}", j.titre, j.code, etat_texte(&e).0);
+            println!("{} [{}] : {}", j.titre, j.code, etat_texte(&e));
         }
         std::process::exit(echecs.min(100));
     }
-    let opts = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 760.0]).with_title("ultranative"), ..Default::default() };
-    eframe::run_native("Nintendo 64 natif", opts, Box::new(|cc| {
-        theme(&cc.egui_ctx);
-        Ok(Box::new(Menu::new()))
-    }))
+    let Some(c) = n64native::window::carte(None, true) else {
+        n64native::window::alerte(n64native::window::SANS_CARTE);
+        std::process::exit(6);
+    };
+    let setup = eframe::egui_wgpu::WgpuSetup::Existing(eframe::egui_wgpu::WgpuSetupExisting { instance: c.instance, adapter: c.adapter, device: c.device, queue: c.queue });
+    let opts = eframe::NativeOptions {
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration { wgpu_setup: setup, ..Default::default() }, viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 760.0]).with_title("ultranative"), ..Default::default() };
+    let r = eframe::run_native("ultranative", opts, Box::new(|cc| {
+        vue::theme(&cc.egui_ctx);
+        Ok(Box::new(Menu::new(cc.egui_ctx.clone())))
+    }));
+    if let Err(e) = &r {
+        n64native::window::alerte(&format!("{}\n\n({e})", n64native::window::SANS_CARTE));
+    }
+    r
 }
